@@ -15,6 +15,22 @@ priv fn mcp_normalize(raw: [str]) -> Vec<str> {
     out
 }
 
+priv fn mcp_split(csv: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in csv.split(",") {
+        let s = item.trim()
+        if !s.is_empty() { out.push(s.clone()) }
+    }
+    mcp_normalize(out.view_of())
+}
+
+priv fn mcp_contains(items: [str], target: str) -> bool {
+    for item in items {
+        if item == target { return true }
+    }
+    false
+}
+
 priv fn mcp_parse_patch(body: str) -> Result<Vec<str>, str> fails { std.json.Bad, providers.opencompat.ChatEncodeError } {
     if providers.opencompat.chat_check_fragment(body)? != .Object {
         return .Err("expected a JSON object")
@@ -32,7 +48,42 @@ priv fn mcp_parse_patch(body: str) -> Result<Vec<str>, str> fails { std.json.Bad
     .Ok(mcp_normalize(out.view_of()))
 }
 
-priv fn mcp_agent_default(agents_state: app.serve.webagents.ServerAgents, agent_name: str, config_file: str) -> Vec<str>
+priv fn mcp_select_permitted(names: [str], config_file: str) -> Result<Vec<str>, str> needs { mcp.Native } {
+    let norm = mcp_normalize(names)
+    if norm.is_empty() { return .Ok([]) }
+    let wanted = std.text.join(norm.clone(), ",")
+    let request = "{\"servers\":${std.json.encode(wanted)},\"sources\":[],\"strict\":false,\"yaml\":${std.json.encode(config_file)}}"
+    let keep = mcp.native("select", request)?
+    .Ok(mcp_split(keep))
+}
+
+priv fn mcp_db_read(store_path: str, sid: str) -> Result<Option<str>, str> needs { app.memory.SqlNative } {
+    if store_path.is_empty() || sid.is_empty() { return .Ok(.None) }
+    let res = app.memory.sql_batch(store_path, "session_ro", [app.memory.SqlStmt {
+        sql: "SELECT mcp FROM sessions WHERE id = ?1",
+        params_json: "[${std.json.encode(sid)}]",
+    }], 65536)?
+    if res.is_empty() { return .Ok(.None) }
+    let parsed: Result<Option<str>, str> = try {
+        let rows = std.json.Cursor.new(res[0].rows_json)
+        let .Some(first) = rows.next_elem()? else { return .Ok(.None) }
+        let .Some(val) = first.opt_field("mcp")? else { return .Ok(.None) }
+        if val.kind()? == .Null { return .Ok(.None) }
+        .Ok(.Some(val.as_str()?.clone()))
+    } catch { _ => .Err("invalid persisted MCP selection") }
+    parsed
+}
+
+pub fn mcp_db_write(store_path: str, sid: str, csv: str) -> Result<(), str> needs { app.memory.SqlNative } {
+    if store_path.is_empty() || sid.is_empty() { return .Ok(()) }
+    let _ = app.memory.sql_batch(store_path, "session_rw", [app.memory.SqlStmt {
+        sql: "UPDATE sessions SET mcp = ?1 WHERE id = ?2",
+        params_json: "[${std.json.encode(csv)},${std.json.encode(sid)}]",
+    }], 65536)?
+    .Ok(())
+}
+
+priv fn mcp_agent_default(agents_state: app.serve.webagents.ServerAgents, agent_name: str, config_file: str) -> Result<Vec<str>, str>
 needs { agents.profile.Native, mcp.Native, std.sys.Env } {
     let servers: Vec<str> = if agents_state.pinned is .Some(p) {
         p.run.mcp.clone()
@@ -42,19 +93,8 @@ needs { agents.profile.Native, mcp.Native, std.sys.Env } {
             .Err(_) => [],
         }
     } else { [] }
-    if servers.is_empty() { return [] }
-    let dummy = agents.profile.AgentProfile { run: agents.profile.RunSettings { mcp: move servers } }
-    match app.ask.agent_mcp(dummy, app.ask.Flags {}, config_file) {
-        .Ok((keep, _)) => {
-            let out: Vec<str> = []
-            for item in keep.split(",") {
-                let s = item.trim()
-                if !s.is_empty() { out.push(s.clone()) }
-            }
-            mcp_normalize(out.view_of())
-        },
-        .Err(_) => [],
-    }
+    if servers.is_empty() { return .Ok([]) }
+    mcp_select_permitted(servers.view_of(), config_file)
 }
 
 priv fn mcp_state_json(rows: [mcp.LiveServer], enabled: Vec<str>) -> str {
@@ -62,10 +102,7 @@ priv fn mcp_state_json(rows: [mcp.LiveServer], enabled: Vec<str>) -> str {
     let count: u64 = 0
     for row in rows {
         if count > 0 { servers_json.push(",") }
-        let is_enabled = false
-        for name in enabled {
-            if name == row.name { is_enabled = true; break }
-        }
+        let is_enabled = mcp_contains(enabled.view_of(), row.name)
         let status = if row.ready { "ready" } else { "stopped" }
         let enabled_str = if is_enabled { "true" } else { "false" }
         let tool_count = row.tools.len()
@@ -82,7 +119,7 @@ priv fn mcp_lookup(m: Map<str, Vec<str>>, key: str) -> Option<Vec<str>> {
 }
 
 pub fn mcp_route(req: app.serve.Request, agents_state: app.serve.webagents.ServerAgents, mut runs: Runs) -> Option<(u64, str)>
-needs { agents.profile.Native, mcp.Native, image.Native, std.sys.Env } {
+needs { agents.profile.Native, mcp.Native, image.Native, app.memory.SqlNative, std.sys.Env } {
     if !req.path.starts_with("/v1/sessions/") || !req.path.ends_with("/mcp") { return .None }
     let sid = req.path[13..req.path.len() - 4]
     if sid.is_empty() || sid.contains("/") { return .None }
@@ -101,6 +138,16 @@ needs { agents.profile.Native, mcp.Native, image.Native, std.sys.Env } {
         .Ok(v) => move v,
         .Err(e) => return .Some((500, openai_error("server_error", e))),
     }
+    let all_names: Vec<str> = []
+    for row in rows { all_names.push(row.name.clone()) }
+    let permitted = match mcp_select_permitted(all_names.view_of(), agents_state.config_file) {
+        .Ok(v) => move v,
+        .Err(e) => return .Some((500, openai_error("server_error", e))),
+    }
+    let allowed_rows: Vec<mcp.LiveServer> = []
+    for row in rows {
+        if mcp_contains(permitted.view_of(), row.name) { allowed_rows.push(row.clone()) }
+    }
     if req.method == "PATCH" {
         if !is_json_content_type(req.content_type) {
             return .Some((415, openai_error("invalid_request_error", "Content-Type must be application/json")))
@@ -110,12 +157,13 @@ needs { agents.profile.Native, mcp.Native, image.Native, std.sys.Env } {
             .Err(e) => return .Some((400, openai_error("invalid_request_error", e))),
         }
         let missing: Vec<str> = []
+        let denied: Vec<str> = []
         for name in requested {
-            let found = false
-            for row in rows {
-                if row.name == name { found = true; break }
+            if !mcp_contains(all_names.view_of(), name) {
+                missing.push(name.clone())
+            } else if !mcp_contains(permitted.view_of(), name) {
+                denied.push(name.clone())
             }
-            if !found { missing.push(name.clone()) }
         }
         if !missing.is_empty() {
             let msg = if missing.len() == 1 {
@@ -125,35 +173,89 @@ needs { agents.profile.Native, mcp.Native, image.Native, std.sys.Env } {
             }
             return .Some((400, openai_error("invalid_request_error", msg)))
         }
+        if !denied.is_empty() {
+            let msg = if denied.len() == 1 {
+                "MCP server ${std.json.encode(denied[0])} is not permitted by access policy"
+            } else {
+                "MCP servers are not permitted by access policy: ${std.text.join(denied.clone(), ", ")}"
+            }
+            return .Some((403, openai_error("permission_error", msg)))
+        }
+        if !is_draft && !runs.store_path.is_empty() {
+            let csv = std.text.join(requested.clone(), ",")
+            if mcp_db_write(runs.store_path, sid, csv) is .Err(e) {
+                return .Some((500, openai_error("server_error", e)))
+            }
+        }
         runs.mcp_selections.insert(sid.clone(), requested.clone())
-        return .Some((200, mcp_state_json(rows.view_of(), requested)))
+        return .Some((200, mcp_state_json(allowed_rows.view_of(), requested)))
     }
-    let enabled: Vec<str> = match mcp_lookup(runs.mcp_selections, sid) {
+    let raw_enabled: Vec<str> = match mcp_lookup(runs.mcp_selections, sid) {
         .Some(sel) => move sel,
-        .None => mcp_agent_default(agents_state, agent_name, agents_state.config_file),
+        .None => {
+            if !is_draft && !runs.store_path.is_empty() {
+                match mcp_db_read(runs.store_path, sid) {
+                    .Ok(.Some(csv)) => mcp_split(csv),
+                    .Ok(.None) => match mcp_agent_default(agents_state, agent_name, agents_state.config_file) {
+                        .Ok(v) => move v,
+                        .Err(e) => return .Some((500, openai_error("server_error", e))),
+                    },
+                    .Err(e) => return .Some((500, openai_error("server_error", e))),
+                }
+            } else {
+                match mcp_agent_default(agents_state, agent_name, agents_state.config_file) {
+                    .Ok(v) => move v,
+                    .Err(e) => return .Some((500, openai_error("server_error", e))),
+                }
+            }
+        },
     }
-    .Some((200, mcp_state_json(rows.view_of(), enabled)))
+    let enabled: Vec<str> = []
+    for name in raw_enabled {
+        if mcp_contains(permitted.view_of(), name) { enabled.push(name.clone()) }
+    }
+    .Some((200, mcp_state_json(allowed_rows.view_of(), enabled)))
 }
 
-pub fn session_mcp_servers(mut runs: Runs, sid: str, draft_id: str, profile: app.serve.webagents.Profile, config_file: str) -> Result<str, str>
-needs { mcp.Native } {
-    if !draft_id.is_empty() && !sid.is_empty() {
-        if mcp_lookup(runs.mcp_selections, draft_id) is .Some(sel) && mcp_lookup(runs.mcp_selections, sid).is_none() {
-            runs.mcp_selections.insert(sid.clone(), sel.clone())
+/// Resolve and clean the session's MCP selection (matching Go's cleanPersistedMCPSelection).
+/// Returns `(comma_separated_servers, should_persist_after_commit)`.
+pub fn session_mcp_servers(mut runs: Runs, sid: str, draft_id: str, is_new: bool, profile: app.serve.webagents.Profile, config_file: str) -> Result<(str, bool), str>
+needs { mcp.Native, app.memory.SqlNative } {
+    if is_new {
+        let initial: Vec<str> = if !draft_id.is_empty() {
+            match mcp_lookup(runs.mcp_selections, draft_id) {
+                .Some(sel) => move sel,
+                .None => profile.run.mcp.clone(),
+            }
+        } else {
+            profile.run.mcp.clone()
         }
+        let cleaned = mcp_select_permitted(initial.view_of(), config_file)?
+        if !sid.is_empty() {
+            runs.mcp_selections.insert(sid.clone(), cleaned.clone())
+        }
+        return .Ok((std.text.join(cleaned.clone(), ","), true))
     }
+    let persisted_raw: Option<str> = if !runs.store_path.is_empty() && !sid.is_empty() {
+        mcp_db_read(runs.store_path, sid)?
+    } else { .None }
+    let raw_list: Vec<str> = match persisted_raw {
+        .Some(csv) => mcp_split(csv),
+        .None => match mcp_lookup(runs.mcp_selections, sid) {
+            .Some(sel) => move sel,
+            .None => profile.run.mcp.clone(),
+        },
+    }
+    let cleaned = mcp_select_permitted(raw_list.view_of(), config_file)?
+    let cleaned_csv = std.text.join(cleaned.clone(), ",")
     if !sid.is_empty() {
-        if mcp_lookup(runs.mcp_selections, sid) is .Some(sel) {
-            return .Ok(std.text.join(sel.clone(), ","))
-        }
+        runs.mcp_selections.insert(sid.clone(), cleaned.clone())
     }
-    if !draft_id.is_empty() {
-        if mcp_lookup(runs.mcp_selections, draft_id) is .Some(sel) {
-            return .Ok(std.text.join(sel.clone(), ","))
+    if persisted_raw is .Some(prev) {
+        if prev != cleaned_csv && !runs.store_path.is_empty() && !sid.is_empty() {
+            mcp_db_write(runs.store_path, sid, cleaned_csv)?
         }
+        return .Ok((cleaned_csv, false))
     }
-    if profile.run.mcp.is_empty() { return .Ok("") }
-    let dummy = agents.profile.AgentProfile { run: profile.run.clone() }
-    let (keep, _) = app.ask.agent_mcp(dummy, app.ask.Flags {}, config_file)?
-    .Ok(keep)
+    .Ok((cleaned_csv, !cleaned_csv.is_empty()))
 }

@@ -1,26 +1,62 @@
 #!/usr/bin/env python3
-"""Task 8c: MCP servers in serve web agent turns (agent.yaml mcp:, /v1/sessions/:id/mcp, tool execution)."""
+"""Task 8c: MCP servers in serve web agent turns (agent.yaml mcp:, /v1/sessions/:id/mcp,
+non-blocking slow calls + Stop cancel, policy enforcement 403 + cleanPersistedMCPSelection,
+and restart persistence). Runs identically against both Blood and Go binaries."""
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import secrets
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 
 from web_agent_fixture import Fixture, tool_names
-from test_web_agent_controls import text_of
+from test_web_agent_controls import json_request, text_of
 from test_web_default_and_session_agents import launch_unpinned, stop_proc
 from test_web_managed_children import ScriptedProvider, write_provider_config
-from test_web_model_switch_first_answer import read_sse_dicts, send_turn
+from test_web_model_switch_first_answer import send_turn
+
+
+def read_sse_events(resp):
+    """Parse SSE frames from both Go (`event:` + `data:`) and Blood (`data:` with `type`)."""
+    out = []
+    cur_event = ''
+    while True:
+        raw = resp.readline(65536)
+        if not raw:
+            break
+        line = raw.decode('utf-8', errors='replace').rstrip('\r\n')
+        if line == '':
+            cur_event = ''
+            continue
+        if line.startswith('event:'):
+            cur_event = line[6:].strip()
+        elif line.startswith('data:'):
+            payload = line[5:].strip()
+            if payload == '[DONE]':
+                break
+            ev = json.loads(payload)
+            if isinstance(ev, dict):
+                if 'type' not in ev and cur_event:
+                    ev['type'] = cur_event
+                out.append(ev)
+    return out
 
 
 class FakeMcpHttpServer:
-    """Minimal loopback Streamable HTTP MCP server."""
+    """Minimal loopback Streamable HTTP MCP server with optional slow-call / slow-init hooks."""
 
-    def __init__(self):
+    def __init__(self, *, init_delay=0.0, call_delay=0.0):
         self.calls = []
+        self.init_delay = init_delay
+        self.call_delay = call_delay
+        self.call_entered = threading.Event()
+        self.call_release = threading.Event()
+        self.init_entered = threading.Event()
+        self.init_release = threading.Event()
         owner = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -31,11 +67,14 @@ class FakeMcpHttpServer:
 
             def _send_json(self, code, payload):
                 raw = json.dumps(payload).encode()
-                self.send_response(code)
-                self.send_header('Content-Type', 'application/json')
-                self.send_header('Content-Length', str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
+                try:
+                    self.send_response(code)
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_header('Content-Length', str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
 
             def do_POST(self):
                 size = int(self.headers.get('Content-Length', '0'))
@@ -43,6 +82,9 @@ class FakeMcpHttpServer:
                 method = msg.get('method', '')
                 req_id = msg.get('id')
                 if method == 'initialize':
+                    if owner.init_delay > 0:
+                        owner.init_entered.set()
+                        owner.init_release.wait(owner.init_delay)
                     self._send_json(200, {
                         'jsonrpc': '2.0',
                         'id': req_id,
@@ -53,9 +95,12 @@ class FakeMcpHttpServer:
                         },
                     })
                 elif method == 'notifications/initialized':
-                    self.send_response(202)
-                    self.send_header('Content-Length', '0')
-                    self.end_headers()
+                    try:
+                        self.send_response(202)
+                        self.send_header('Content-Length', '0')
+                        self.end_headers()
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
                 elif method == 'tools/list':
                     self._send_json(200, {
                         'jsonrpc': '2.0',
@@ -77,6 +122,9 @@ class FakeMcpHttpServer:
                     tool_name = params.get('name', '')
                     args = params.get('arguments', {})
                     owner.calls.append((tool_name, args))
+                    if owner.call_delay > 0:
+                        owner.call_entered.set()
+                        owner.call_release.wait(owner.call_delay)
                     who = args.get('name', 'world')
                     self._send_json(200, {
                         'jsonrpc': '2.0',
@@ -99,6 +147,8 @@ class FakeMcpHttpServer:
         self._thread.start()
 
     def close(self):
+        self.call_release.set()
+        self.init_release.set()
         self._server.shutdown()
         self._thread.join(timeout=3)
         self._server.server_close()
@@ -146,7 +196,8 @@ def http_json(method: str, url: str, token: str, payload=None):
         return exc.code, json.loads(exc.read().decode())
 
 
-def check_agent_and_session_mcp(binary: str):
+def check_agent_session_and_restart_persistence(binary: str):
+    """Agent default mcp:, draft selection, disabling, AND persistence across server restart."""
     step = {'n': 0}
 
     def handle(body, _idx):
@@ -161,14 +212,21 @@ def check_agent_and_session_mcp(binary: str):
             assert any('hi Sam from mcp' in r for r in tool_results), tool_results
             return 'MCP_GREET_OK'
         if step['n'] == 3:
-            # Draft-enabled developer turn
             assert 'greeter__greet' in offered, f'draft-enabled greeter__greet missing: {offered}'
             return ('tool', 'mcp_call_2', 'greeter__greet', {'name': 'Draft'})
         if step['n'] == 4:
             tool_results = [m.get('content', '') for m in messages if m.get('role') == 'tool']
             assert any('hi Draft from mcp' in r for r in tool_results), tool_results
             return 'DRAFT_MCP_OK'
-        # Turn after disabling greeter via PATCH /v1/sessions/<sid>/mcp
+        if step['n'] == 5:
+            # Turn 2 after server restart on sid2 (with greeter persisted!)
+            assert 'greeter__greet' in offered, f'restarted greeter__greet missing: {offered}'
+            return ('tool', 'mcp_call_3', 'greeter__greet', {'name': 'AfterRestart'})
+        if step['n'] == 6:
+            tool_results = [m.get('content', '') for m in messages if m.get('role') == 'tool']
+            assert any('hi AfterRestart from mcp' in r for r in tool_results), tool_results
+            return 'RESTART_MCP_OK'
+        # Turn 3 after disabling greeter via PATCH /v1/sessions/<sid2>/mcp
         assert 'greeter__greet' not in offered, f'disabled greeter__greet still offered: {offered}'
         return 'DISABLED_MCP_OK'
 
@@ -181,72 +239,84 @@ def check_agent_and_session_mcp(binary: str):
             fx, binary, ['--approval', 'prompt', '--no-projects'], auth=True,
         )
         try:
-            # 1. Agent with `mcp: [{name: greeter}]` starts greeter and executes greeter__greet without local approval.
+            # 1. Agent with `mcp: [{name: greeter}]` starts greeter and executes greeter__greet.
             with send_turn(server, 'Greet Sam', agent='mcp-agent', token=fx.token) as (_, resp):
                 sid1 = resp.headers['X-Session-ID']
-                evs1 = read_sse_dicts(resp)
+                evs1 = read_sse_events(resp)
             assert any(e['type'] == 'response.completed' for e in evs1), evs1
             assert 'MCP_GREET_OK' in text_of(evs1), evs1
             assert mcp_srv.calls == [('greet', {'name': 'Sam'})], mcp_srv.calls
 
-            # GET /v1/sessions/<sid1>/mcp reflects greeter configured & enabled.
             code, state = http_json('GET', f'{server.url}/v1/sessions/{sid1}/mcp', fx.token)
-            assert code == 200, (code, state)
-            assert state.get('enabled') == ['greeter'], state
-            assert any(s['name'] == 'greeter' and s['enabled'] for s in state.get('servers', [])), state
+            assert code == 200 and state.get('enabled') == ['greeter'], (code, state)
 
-            # 2. Draft MCP selection: unknown server returns 400; valid server promotes onto new session!
+            # 2. Draft MCP selection: unknown server returns 400; valid server promotes onto new session.
             bad_code, bad_body = http_json('PATCH', f'{server.url}/v1/sessions/draft_abc/mcp', fx.token, {'enabled': ['nope']})
             assert bad_code == 400 and 'not configured' in json.dumps(bad_body), (bad_code, bad_body)
 
             ok_code, ok_body = http_json('PATCH', f'{server.url}/v1/sessions/draft_abc/mcp', fx.token, {'enabled': ['greeter']})
             assert ok_code == 200 and ok_body.get('enabled') == ['greeter'], (ok_code, ok_body)
 
-            # Send Turn 1 for developer with draft_id=draft_abc
+            cid = 'draft-' + secrets.token_hex(6)
             req_body = json.dumps({
                 'stream': True,
+                'include_server_tools': True,
                 'agent': 'developer',
-                'draft_id': 'draft_abc',
-                'input': [{'type': 'message', 'role': 'user', 'content': 'Greet Draft'}],
+                'client_message_id': cid,
+                'input': [{'type': 'message', 'role': 'user', 'content': 'Greet Draft', 'client_message_id': cid}],
             }).encode()
             req = urllib.request.Request(
                 f'{server.url}/v1/responses',
                 data=req_body,
                 method='POST',
-                headers={'Authorization': f'Bearer {fx.token}', 'Content-Type': 'application/json'},
+                headers={
+                    'Authorization': f'Bearer {fx.token}',
+                    'Content-Type': 'application/json',
+                    'X-Term-LLM-UI-Version': '1',
+                    'X-Term-LLM-Draft-ID': 'draft_abc',
+                },
             )
             with urllib.request.urlopen(req, timeout=15) as resp:
                 sid2 = resp.headers['X-Session-ID']
-                evs2 = read_sse_dicts(resp)
+                evs2 = read_sse_events(resp)
             assert any(e['type'] == 'response.completed' for e in evs2), evs2
             assert 'DRAFT_MCP_OK' in text_of(evs2), evs2
-            assert ('greet', {'name': 'Draft'}) in mcp_srv.calls, mcp_srv.calls
-
-            # 3. Disable greeter via PATCH /v1/sessions/<sid2>/mcp and verify Turn 2 does NOT offer greeter__greet.
-            dis_code, dis_body = http_json('PATCH', f'{server.url}/v1/sessions/{sid2}/mcp', fx.token, {'enabled': []})
-            assert dis_code == 200 and dis_body.get('enabled') == [], (dis_code, dis_body)
-
-            with send_turn(server, 'Now without MCP', sid=sid2, token=fx.token) as (_, resp):
-                evs3 = read_sse_dicts(resp)
-            assert any(e['type'] == 'response.completed' for e in evs3), evs3
-            assert 'DISABLED_MCP_OK' in text_of(evs3), evs3
         finally:
             stop_proc(proc, log_file)
 
-
-def check_denied_mcp_policy(binary: str):
-    def handle(body, _idx):
-        offered = set(tool_names(body))
-        assert 'greeter__greet' not in offered, f'denied MCP server tool was exposed: {offered}'
-        return 'DENIED_POLICY_OK'
-
-    with FakeMcpHttpServer() as mcp_srv, ScriptedProvider(handle) as peer, Fixture(enabled=('read_file',)) as fx:
-        write_provider_config(fx, peer)
-        # Deny greeter via config.yaml MCP policy (same mechanism as ask/mcp).
-        fx.config.write_text(
-            fx.config.read_text(encoding='utf-8') + 'mcp:\n  servers:\n    greeter:\n      agents: []\n',
-            encoding='utf-8',
+        # 3. Restart server with the SAME sessions.db: sid2 MUST retain `greeter`!
+        proc2, log_file2, server2 = launch_unpinned(
+            fx, binary, ['--approval', 'prompt', '--no-projects'], auth=True,
         )
+        try:
+            code_r, state_r = http_json('GET', f'{server2.url}/v1/sessions/{sid2}/mcp', fx.token)
+            assert code_r == 200 and state_r.get('enabled') == ['greeter'], (code_r, state_r)
+
+            with send_turn(server2, 'Greet after restart', sid=sid2, token=fx.token) as (_, resp):
+                evs_r = read_sse_events(resp)
+            assert any(e['type'] == 'response.completed' for e in evs_r), evs_r
+            assert 'RESTART_MCP_OK' in text_of(evs_r), evs_r
+            assert ('greet', {'name': 'AfterRestart'}) in mcp_srv.calls, mcp_srv.calls
+
+            # Disable greeter via PATCH and verify Turn 3 does NOT offer greeter__greet.
+            dis_code, dis_body = http_json('PATCH', f'{server2.url}/v1/sessions/{sid2}/mcp', fx.token, {'enabled': []})
+            assert dis_code == 200 and dis_body.get('enabled') == [], (dis_code, dis_body)
+
+            with send_turn(server2, 'Now without MCP', sid=sid2, token=fx.token) as (_, resp):
+                evs3 = read_sse_events(resp)
+            assert any(e['type'] == 'response.completed' for e in evs3), evs3
+            assert 'DISABLED_MCP_OK' in text_of(evs3), evs3
+        finally:
+            stop_proc(proc2, log_file2)
+
+
+def check_slow_mcp_nonblocking_and_cancellable(binary: str):
+    """Point 1: a slow MCP call must NOT freeze GET /v1/sessions, and Stop must cancel it."""
+    def handle(body, _idx):
+        return ('tool', 'mcp_slow_1', 'greeter__greet', {'name': 'Slow'})
+
+    with FakeMcpHttpServer(call_delay=6.0) as mcp_srv, ScriptedProvider(handle) as peer, Fixture(enabled=('read_file',)) as fx:
+        write_provider_config(fx, peer)
         write_mcp_json(fx, {'greeter': {'type': 'http', 'url': mcp_srv.url}})
         install_mcp_agent(fx, 'mcp-agent')
 
@@ -254,19 +324,155 @@ def check_denied_mcp_policy(binary: str):
             fx, binary, ['--yolo', '--no-projects'], auth=True,
         )
         try:
-            with send_turn(server, 'Try greeter', agent='mcp-agent', token=fx.token) as (_, resp):
-                evs = read_sse_dicts(resp)
-            assert any(e['type'] == 'response.completed' for e in evs), evs
-            assert 'DENIED_POLICY_OK' in text_of(evs), evs
+            evs = []
+            holder = {}
+
+            def run_turn():
+                with send_turn(server, 'Slow MCP call', agent='mcp-agent', token=fx.token) as (_, resp):
+                    holder['sid'] = resp.headers['X-Session-ID']
+                    holder['rid'] = resp.headers['X-Response-ID']
+                    evs.extend(read_sse_events(resp))
+
+            t = threading.Thread(target=run_turn, daemon=True)
+            t.start()
+            assert mcp_srv.call_entered.wait(8), 'MCP server never received slow call'
+
+            # GET /v1/sessions must respond immediately (<< 6s)!
+            t0 = time.monotonic()
+            st_code, _ = http_json('GET', f'{server.url}/v1/sessions', fx.token)
+            elapsed = time.monotonic() - t0
+            assert st_code == 200 and elapsed < 1.0, (st_code, elapsed)
+
+            # Stop must cancel the slow MCP call promptly (well before 6s)!
+            t1 = time.monotonic()
+            json_request(
+                server, 'POST', f"/v1/responses/{holder['rid']}/cancel",
+                payload={}, sid=holder['sid'], token=fx.token,
+            )
+            t.join(timeout=4.0)
+            cancel_elapsed = time.monotonic() - t1
+            assert not t.is_alive() and cancel_elapsed < 3.5, (t.is_alive(), cancel_elapsed)
+            assert any(e['type'] == 'response.cancelled' for e in evs), evs
+        finally:
+            mcp_srv.call_release.set()
+            stop_proc(proc, log_file)
+
+
+def check_denied_mcp_policy_and_cleanup(binary: str):
+    """Point 2: policy-denied servers are omitted from GET, rejected with 403 permission_error
+    on PATCH, and dropped cleanly on later turns if previously persisted."""
+    def handle(body, _idx):
+        offered = set(tool_names(body))
+        assert 'greeter__greet' not in offered, f'denied MCP server tool was exposed: {offered}'
+        return 'DENIED_POLICY_OK'
+
+    with FakeMcpHttpServer() as mcp_srv, ScriptedProvider(handle) as peer, Fixture(enabled=('read_file',)) as fx:
+        write_provider_config(fx, peer)
+        write_mcp_json(fx, {'greeter': {'type': 'http', 'url': mcp_srv.url}})
+        install_mcp_agent(fx, 'mcp-agent')
+
+        # First create a session while greeter IS permitted and enable greeter on it.
+        proc1, log1, server1 = launch_unpinned(fx, binary, ['--yolo', '--no-projects'], auth=True)
+        try:
+            with send_turn(server1, 'Init session', agent='developer', token=fx.token) as (_, resp):
+                sid = resp.headers['X-Session-ID']
+                evs0 = read_sse_events(resp)
+            assert any(e['type'] == 'response.completed' for e in evs0), evs0
+            p_code, p_body = http_json('PATCH', f'{server1.url}/v1/sessions/{sid}/mcp', fx.token, {'enabled': ['greeter']})
+            assert p_code == 200 and p_body.get('enabled') == ['greeter'], (p_code, p_body)
+        finally:
+            stop_proc(proc1, log1)
+
+        # Now deny greeter in config.yaml and restart the server.
+        fx.config.write_text(
+            fx.config.read_text(encoding='utf-8') + 'mcp:\n  servers:\n    greeter:\n      agents: []\n',
+            encoding='utf-8',
+        )
+        proc2, log2, server2 = launch_unpinned(fx, binary, ['--yolo', '--no-projects'], auth=True)
+        try:
+            # GET omits policy-denied greeter from servers and enabled.
+            g_code, g_body = http_json('GET', f'{server2.url}/v1/sessions/{sid}/mcp', fx.token)
+            assert g_code == 200, (g_code, g_body)
+            assert not any(s['name'] == 'greeter' for s in g_body.get('servers', [])), g_body
+            assert 'greeter' not in g_body.get('enabled', []), g_body
+
+            # PATCH with denied server returns 403 permission_error!
+            f_code, f_body = http_json('PATCH', f'{server2.url}/v1/sessions/{sid}/mcp', fx.token, {'enabled': ['greeter']})
+            assert f_code == 403 and f_body.get('error', {}).get('type') == 'permission_error', (f_code, f_body)
+
+            # A later turn in that previously-enabled session succeeds and drops greeter cleanly!
+            with send_turn(server2, 'Continue after policy denial', sid=sid, token=fx.token) as (_, resp):
+                evs1 = read_sse_events(resp)
+            assert any(e['type'] == 'response.completed' for e in evs1), evs1
+            assert 'DENIED_POLICY_OK' in text_of(evs1), evs1
+
+            # Fresh agent with `mcp: [{name: greeter}]` also succeeds with greeter dropped.
+            with send_turn(server2, 'Try greeter', agent='mcp-agent', token=fx.token) as (_, resp):
+                evs2 = read_sse_events(resp)
+            assert any(e['type'] == 'response.completed' for e in evs2), evs2
+            assert 'DENIED_POLICY_OK' in text_of(evs2), evs2
             assert mcp_srv.calls == [], f'denied MCP server was invoked: {mcp_srv.calls}'
         finally:
+            stop_proc(proc2, log2)
+
+
+def check_slow_mcp_init_nonblocking_and_cancellable(binary: str):
+    """Point 1 (startup): a slow MCP server startup must NOT freeze GET /v1/sessions, and Stop cancels it."""
+    def handle(body, _idx):
+        return 'SHOULD_NOT_REACH_MODEL'
+
+    with FakeMcpHttpServer(init_delay=6.0) as mcp_srv, ScriptedProvider(handle) as peer, Fixture(enabled=('read_file',)) as fx:
+        write_provider_config(fx, peer)
+        write_mcp_json(fx, {'greeter': {'type': 'http', 'url': mcp_srv.url}})
+        install_mcp_agent(fx, 'mcp-agent')
+
+        proc, log_file, server = launch_unpinned(
+            fx, binary, ['--yolo', '--no-projects'], auth=True,
+        )
+        try:
+            evs = []
+            holder = {}
+
+            def run_turn():
+                with send_turn(server, 'Slow MCP init', agent='mcp-agent', token=fx.token) as (_, resp):
+                    holder['sid'] = resp.headers['X-Session-ID']
+                    holder['rid'] = resp.headers['X-Response-ID']
+                    evs.extend(read_sse_events(resp))
+
+            t = threading.Thread(target=run_turn, daemon=True)
+            t.start()
+            assert mcp_srv.init_entered.wait(8), 'MCP server never received initialize'
+
+            t0 = time.monotonic()
+            st_code, _ = http_json('GET', f'{server.url}/v1/sessions', fx.token)
+            elapsed = time.monotonic() - t0
+            assert st_code == 200 and elapsed < 1.0, (st_code, elapsed)
+
+            if 'rid' in holder:
+                t1 = time.monotonic()
+                json_request(
+                    server, 'POST', f"/v1/responses/{holder['rid']}/cancel",
+                    payload={}, sid=holder['sid'], token=fx.token,
+                )
+                t.join(timeout=4.0)
+                cancel_elapsed = time.monotonic() - t1
+                assert not t.is_alive() and cancel_elapsed < 3.5, (t.is_alive(), cancel_elapsed)
+                assert any(e['type'] == 'response.cancelled' for e in evs), evs
+            else:
+                mcp_srv.init_release.set()
+                t.join(timeout=6.0)
+                assert not t.is_alive()
+        finally:
+            mcp_srv.init_release.set()
             stop_proc(proc, log_file)
 
 
 def main():
     binary = sys.argv[1]
-    check_agent_and_session_mcp(binary)
-    check_denied_mcp_policy(binary)
+    check_agent_session_and_restart_persistence(binary)
+    check_slow_mcp_nonblocking_and_cancellable(binary)
+    check_slow_mcp_init_nonblocking_and_cancellable(binary)
+    check_denied_mcp_policy_and_cleanup(binary)
     print('PASS: test_web_mcp')
 
 

@@ -292,7 +292,7 @@ priv fn settle(mut runs: Runs, committed: bool, now: u64, failure: str = "", err
 }
 
 pub fn post(req: app.serve.Request, name: str, model: str, cfg: cmd.CliConfig, path: str, agents_state: app.serve.webagents.ServerAgents, mut runs: Runs)
-needs { classify.transport.Native, agents.profile.Native, mcp.Native, session.Native, config.Yaml, image.Native, render.markdown.Parser, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Process, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc } {
+needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, mcp.Native, session.Native, config.Yaml, image.Native, render.markdown.Parser, std.sys.Threads, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Process, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc } {
     prune(mut runs,std.sys.Clock.now())
     if runs.active.is_some() { error(409,"Response already running"); return }
     let pinned = agents_state.pinned.is_some()
@@ -412,6 +412,18 @@ needs { classify.transport.Native, agents.profile.Native, mcp.Native, session.Na
         recover_reply(handle,410,"",r#"{"error":{"message":"Upload expired before admission; upload again"}}"#)
         return
     }
+    let session_key = if chat.id.is_empty() { slot.id.clone() } else { chat.id.clone() }
+    let draft_id = if !req.draft_id.is_empty() { req.draft_id.clone() } else { input.draft_id.clone() }
+    let (mcp_servers, persist_mcp) = if profile is .Some(p) {
+        let mcp_cfg = if !path.is_empty() { path.clone() } else { agents_state.config_file.clone() }
+        match session_mcp_servers(mut runs, session_key, draft_id, chat.id.is_empty(), p, mcp_cfg) {
+            .Ok(v) => move v,
+            .Err(e) => {
+                recover_reply(handle, 500, "", openai_error("server_error", e))
+                return
+            },
+        }
+    } else { ("", false) }
     // No event-loop pump between transport reservation and starting the POST.
     // A disconnect observed after start only removes this subscriber.
     if image.Native.web_run_sse(handle,0,std.bytes.of_str(raw)) != 1 { return }
@@ -440,14 +452,6 @@ needs { classify.transport.Native, agents.profile.Native, mcp.Native, session.Na
     }
     let timeout_ns = if runs.response_timeout_ns > 0 { runs.response_timeout_ns } else { app.serve.DEFAULT_RESPONSE_TIMEOUT_NS }
     let store_path = runs.store_path.clone()
-    let session_key = if chat.id.is_empty() { slot.id.clone() } else { chat.id.clone() }
-    let mcp_servers = if profile is .Some(p) {
-        let mcp_cfg = if !path.is_empty() { path.clone() } else { agents_state.config_file.clone() }
-        match session_mcp_servers(mut runs, session_key, input.draft_id, p, mcp_cfg) {
-            .Ok(v) => move v,
-            .Err(_) => "",
-        }
-    } else { "" }
     let children = runs.children.remove(session_key) ?? app.serve.childlifecycle.Lifecycle.new()
     let ledger = std.mem.replace<Runs>(mut runs,Runs {})
     let out = app.ask.Output { flags: app.ask.Flags {}, start: std.sys.Clock.now(), timeout: timeout_ns, rich: false, color: false, interactive: false, spinner: false, quiet_reply: true, web_rid: slot.response.clone(), web_runs: .Some(move ledger) }
@@ -491,6 +495,9 @@ needs { classify.transport.Native, agents.profile.Native, mcp.Native, session.Na
             }
             if !session_key.is_empty() {
                 runs.children.insert(session_key.clone(), move children)
+            }
+            if committed && persist_mcp && !runs.store_path.is_empty() && !chat.id.is_empty() {
+                let _ = mcp_db_write(runs.store_path, chat.id, mcp_servers)
             }
             // If a pending model switch never received a saved answer before
             // failure or cancellation, settle its live marker without mutating
