@@ -1,0 +1,156 @@
+namespace app.memory
+
+// `memory images list` and `memory images search` command implementations.
+// Matches Go internal/app/memory/images.go.
+
+pub struct ImagesOptions {
+    pub db_path: str = "",
+    pub agent: str = "",
+    pub limit: i64 = 20,
+    pub offset: i64 = 0,
+    pub as_json: bool = false,
+}
+
+priv fn format_image_bytes(b: i64) -> str {
+    let unit: i64 = 1024
+    if b < unit {
+        return "$b B"
+    }
+    let div: i64 = unit
+    let exp: u64 = 0
+    let n = b / unit
+    while n >= unit && exp < 5 {
+        div *= unit
+        exp += 1
+        n /= unit
+    }
+    let units = ["KB", "MB", "GB", "TB", "PB", "EB"]
+    let val = b.to_f64() / div.to_f64()
+    let scaled = std.f64.round(val * 10.0).to_i64()
+    let whole = scaled / 10
+    let frac = scaled % 10
+    "$whole.$frac ${units[exp]}"
+}
+
+priv fn format_relative_time(created_str: str, now_ns: i64) -> str {
+    let ts_ns = parse_timestamp_ns(created_str) ?? return created_str.clone()
+    let dur_ns = now_ns - ts_ns
+    let minute_ns: i64 = 60 * 1000000000
+    let hour_ns: i64 = 3600 * 1000000000
+    let day_ns: i64 = 86400 * 1000000000
+    let week_ns: i64 = 7 * day_ns
+    if dur_ns < minute_ns {
+        return "just now"
+    }
+    if dur_ns < hour_ns {
+        return "${dur_ns / minute_ns}m ago"
+    }
+    if dur_ns < day_ns {
+        return "${dur_ns / hour_ns}h ago"
+    }
+    if dur_ns < week_ns {
+        return "${dur_ns / day_ns}d ago"
+    }
+    let dt = std.time.utc(std.time.Timestamp { ns: ts_ns })
+    let mon = std.time.month_short(dt.date.month)
+    "$mon ${dt.date.day.to_i64()}"
+}
+
+priv fn encode_images_json(images: [ImageRecord]) -> str {
+    if images.is_empty() {
+        return "[]\n"
+    }
+    let out = "[\n"
+    for i in 0..images.len() {
+        let img = images[i]
+        let ts_norm = match parse_timestamp_ns(img.created_at) {
+            .Some(ns) => format_rfc3339_sec(ns),
+            .None => img.created_at.clone(),
+        }
+        out.push("  {\n")
+        out.push("    \"id\": ${std.json.encode(img.id)},\n")
+        out.push("    \"agent\": ${std.json.encode(img.agent)},\n")
+        out.push("    \"session_id\": ${std.json.encode(img.session_id)},\n")
+        out.push("    \"prompt\": ${std.json.encode(img.prompt)},\n")
+        out.push("    \"output_path\": ${std.json.encode(img.output_path)},\n")
+        out.push("    \"mime_type\": ${std.json.encode(img.mime_type)},\n")
+        out.push("    \"provider\": ${std.json.encode(img.provider)},\n")
+        out.push("    \"width\": ${img.width},\n")
+        out.push("    \"height\": ${img.height},\n")
+        out.push("    \"file_size\": ${img.file_size},\n")
+        out.push("    \"created_at\": ${std.json.encode(ts_norm)}\n")
+        if i + 1 < images.len() {
+            out.push("  },\n")
+        } else {
+            out.push("  }\n")
+        }
+    }
+    out.push("]\n")
+    out
+}
+
+priv fn print_images(images: [ImageRecord], as_json: bool) needs { std.sys.Clock, std.sys.Stdio } {
+    if as_json {
+        print_out(encode_images_json(images))
+        return
+    }
+    if images.is_empty() {
+        print_out("No images found.\n")
+        return
+    }
+    let now_ns = now_epoch_ns()
+    for img in images {
+        let age = format_relative_time(img.created_at, now_ns)
+        let prompt = if img.prompt.len() > 60 {
+            "${safe_utf8_prefix(img.prompt, 57)}..."
+        } else {
+            img.prompt.clone()
+        }
+        let size_str = if img.file_size > 0 { " (${format_image_bytes(img.file_size)})" } else { "" }
+        let dims = if img.width > 0 && img.height > 0 { " ${img.width}x${img.height}" } else { "" }
+        print_out("[$age] $prompt\n  ${img.output_path}$size_str$dims  ${img.provider}\n\n")
+    }
+}
+
+pub fn images_list(opts: ImagesOptions) -> Result<(), str> needs { SqlNative, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let mem_db = resolve_db_path(opts.db_path, "")
+    let images = list_images(mem_db, opts.agent, opts.limit, opts.offset)?
+    print_images(images.view_of(), opts.as_json)
+    .Ok(())
+}
+
+pub fn images_search(opts: ImagesOptions, args: [str]) -> Result<(), str> needs { SqlNative, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let mem_db = resolve_db_path(opts.db_path, "")
+    let query = std.text.join(args.to_vec(), " ").trim()
+    let images = search_images(mem_db, query, opts.agent, opts.limit)?
+    print_images(images.view_of(), opts.as_json)
+    .Ok(())
+}
+
+pub fn images_list_main(fs: cli.FlagSet) -> u8 needs { SqlNative, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let opts = ImagesOptions {
+        db_path: flag_str(fs, "db"),
+        agent: flag_str(fs, "agent"),
+        limit: flag_int(fs, "limit", 20),
+        offset: flag_int(fs, "offset", 0),
+        as_json: flag_bool(fs, "json"),
+    }
+    match images_list(opts) {
+        .Ok(_) => 0u8,
+        .Err(msg) => cmd.cli_error(msg),
+    }
+}
+
+pub fn images_search_main(args: Vec<str>, fs: cli.FlagSet) -> u8 needs { SqlNative, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let opts = ImagesOptions {
+        db_path: flag_str(fs, "db"),
+        agent: flag_str(fs, "agent"),
+        limit: flag_int(fs, "limit", 10),
+        offset: 0,
+        as_json: flag_bool(fs, "json"),
+    }
+    match images_search(opts, args.view_of()) {
+        .Ok(_) => 0u8,
+        .Err(msg) => cmd.cli_error(msg),
+    }
+}
