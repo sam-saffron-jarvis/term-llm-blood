@@ -155,12 +155,45 @@ needs { mcp.Native, image.Native, std.sys.Threads, std.sys.Poll, std.sys.Clock }
     .Ok(if raw_defs == "[]" { "" } else { move raw_defs })
 }
 
+pub fn tool_in_allowlist(allowed: [str], name: str) -> bool {
+    for item in allowed {
+        if item == name { return true }
+    }
+    false
+}
+
+pub fn filter_tool_defs(defs: str, allowed: [str]) -> Result<str, str> {
+    if defs.is_empty() || defs == "[]" { return .Ok("[]") }
+    let out = "["
+    let count: u64 = 0
+    try {
+        let cur = std.json.Cursor.new(defs)
+        if cur.kind()? != .Array { return .Err("invalid web tool definitions") }
+        while (cur.next_elem()?) is .Some(item) {
+            let fn_obj = item.field("function")?
+            let name = fn_obj.field("name")?.as_str()?
+            if !tool_in_allowlist(allowed, name) { continue }
+            if count > 0 { out.push(",") }
+            out.push(std.text.from_utf8_slice(item.raw()?)?)
+            count += 1
+        }
+    } catch {
+        _ => return .Err("invalid web tool definitions"),
+    }
+    out.push("]")
+    .Ok(move out)
+}
+
 pub fn transfer(profile: Profile, mut chat: app.serve.sessions.Chat, exec_chat: app.serve.sessions.Chat, input: app.serve.sessions.Input, slot: app.serve.sessions.Slot, path: str, mut pending_swap: Option<app.serve.modelswap.Switch>, mut children: app.serve.childlifecycle.Lifecycle, store_path: str, config_file: str, mut out: app.ask.Output, mcp_defs: str = "") -> Result<TurnResult,str>
 needs { classify.transport.Native, image.Native, mcp.Native, session.Native, config.Yaml, render.markdown.Parser, agents.profile.Native, std.sys.Threads, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
     // Startup still pins the agent and its exact workspace/tool ceiling.
     // A user model switch or committed refusal handover may select another route.
-    let defs = app.serve.childlifecycle.spawn_definitions(profile)?
-    let skill_defs = skills.tool_defs(profile.skill_run)
+    let raw_defs = app.serve.childlifecycle.spawn_definitions(profile)?
+    let raw_skill_defs = skills.tool_defs(profile.skill_run)
+    let defs = if input.allowed_tools_present { filter_tool_defs(raw_defs, input.allowed_tools.view_of())? } else { move raw_defs }
+    let effective_mcp_defs = if input.allowed_tools_present { filter_tool_defs(mcp_defs, input.allowed_tools.view_of())? } else { mcp_defs.clone() }
+    let skill_defs = if input.allowed_tools_present { filter_tool_defs(raw_skill_defs, input.allowed_tools.view_of())? } else { move raw_skill_defs }
+    let allow_native_search = profile.native_search && (!input.allowed_tools_present || tool_in_allowlist(input.allowed_tools.view_of(), "web_search"))
     let prepared = app.serve.uploads.attachment_round_prepare(chat,profile.system,input)?
     let rounds: Vec<HistoryRound> = []
     let ids: Set<str> = Set.new()
@@ -199,9 +232,9 @@ needs { classify.transport.Native, image.Native, mcp.Native, session.Native, con
     out.web_agent = true
     loop {
         let wire = request(prepared.history,app.serve.sessions.model_selector(active_chat),defs,prepared.users.view_of())?
-        let wire = if mcp_defs.is_empty() { move wire } else { mcp.mcp_body(wire, mcp_defs)? }
-        let wire = if skill_defs.is_empty() { move wire } else { mcp.mcp_body(wire, skill_defs)? }
-        let wire = llm.engine.web_wire(wire, profile.native_search)
+        let wire = if effective_mcp_defs.is_empty() || effective_mcp_defs == "[]" { move wire } else { mcp.mcp_body(wire, effective_mcp_defs)? }
+        let wire = if skill_defs.is_empty() || skill_defs == "[]" { move wire } else { mcp.mcp_body(wire, skill_defs)? }
+        let wire = llm.engine.web_wire(wire, allow_native_search)
         if wire.len() > 1048576 { return .Err("web agent history too large") }
         let _ = round_check(watcher,mut out)?
         let got = app.ask.receive(watcher,mut out,base,wire,rounds.len())
@@ -241,7 +274,7 @@ needs { classify.transport.Native, image.Native, mcp.Native, session.Native, con
             if call.name == "queue_agent" || call.name == "wait_for_jobs" { has_jobs = true }
         }
         let pairs: Vec<HistoryPair> = []
-        if has_jobs && profile.queue && profile.wait {
+        if has_jobs && profile.queue && profile.wait && (!input.allowed_tools_present || tool_in_allowlist(input.allowed_tools.view_of(), calls[0].name)) {
             if calls.len() != 1 { return .Err("a detached job tool must be the only call in its tool round") }
             if calls[0].name == "queue_agent" {
                 let attempt = !spawn_attempted
@@ -250,7 +283,7 @@ needs { classify.transport.Native, image.Native, mcp.Native, session.Native, con
             } else {
                 pairs.push(tools.jobtools.wait_for_jobs_execute(watcher,mut out,chat,calls[0])?)
             }
-        } else if has_spawn && profile.spawn {
+        } else if has_spawn && profile.spawn && (!input.allowed_tools_present || tool_in_allowlist(input.allowed_tools.view_of(), "spawn_agent")) {
             // Treat delegation as a single, synchronous operation. In
             // particular, never execute a reader from a mixed batch before
             // discovering a delegation attempt elsewhere in that batch.
@@ -261,10 +294,12 @@ needs { classify.transport.Native, image.Native, mcp.Native, session.Native, con
         } else {
             let plans: Vec<Option<ToolPlan>> = []
             for call in calls {
-                if !skill_defs.is_empty() && skills.is_runtime_tool(call.name) {
+                if input.allowed_tools_present && !tool_in_allowlist(input.allowed_tools.view_of(), call.name) {
+                    plans.push(.None)
+                } else if !skill_defs.is_empty() && skill_defs != "[]" && skills.is_runtime_tool(call.name) {
                     if call.arguments.len() > 8192 { return .Err("web agent tool arguments exceed activity limit") }
                     plans.push(.None)
-                } else if !mcp_defs.is_empty() && mcp.known(call.name) {
+                } else if !effective_mcp_defs.is_empty() && effective_mcp_defs != "[]" && mcp.known(call.name) {
                     if call.arguments.len() > 16384 { return .Err("web agent tool arguments exceed activity limit") }
                     if mcp.native("preview", call.arguments).is_err() { return .Err("invalid MCP tool arguments") }
                     plans.push(.None)
@@ -282,7 +317,15 @@ needs { classify.transport.Native, image.Native, mcp.Native, session.Native, con
             for i in 0..calls.len() {
                 let call = calls[i]
                 let _ = round_check(watcher,mut out)?
-                if plans[i] is .Some(plan) {
+                if input.allowed_tools_present && !tool_in_allowlist(input.allowed_tools.view_of(), call.name) {
+                    let err_msg = "Error: tool '${call.name}' is not in the active skill's allowed-tools list"
+                    if !tool_start(mut out,call.id,call.name,call.arguments) { return .Err("cannot publish web agent tool activity") }
+                    if !tool_end(mut out,call.id,false) { return .Err("cannot publish web agent tool result") }
+                    pairs.push(HistoryPair {
+                        id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone(),
+                        result: move err_msg, failed: true,
+                    })
+                } else if plans[i] is .Some(plan) {
                     if !tool_start(mut out,call.id,call.name,plan.arguments) { return .Err("cannot publish web agent tool activity") }
                     let result = tools.local_web(watcher,plan,mut out,call.id)?
                     if !tool_end(mut out,call.id,!result.is_error) { return .Err("cannot publish web agent tool result") }
@@ -290,7 +333,7 @@ needs { classify.transport.Native, image.Native, mcp.Native, session.Native, con
                         id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone(),
                         result: result.text.clone(), failed: result.is_error,
                     })
-                } else if !skill_defs.is_empty() && skills.is_runtime_tool(call.name) {
+                } else if !skill_defs.is_empty() && skill_defs != "[]" && skills.is_runtime_tool(call.name) {
                     if !tool_start(mut out,call.id,call.name,call.arguments) { return .Err("cannot publish web agent tool activity") }
                     let (text, failed) = match skills.dispatch(profile.skill_run, call.name, call.arguments) {
                         .Ok(v) => (v, false),
@@ -302,7 +345,7 @@ needs { classify.transport.Native, image.Native, mcp.Native, session.Native, con
                         id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone(),
                         result: move text, failed: is_err,
                     })
-                } else if !mcp_defs.is_empty() && mcp.known(call.name) {
+                } else if !effective_mcp_defs.is_empty() && effective_mcp_defs != "[]" && mcp.known(call.name) {
                     if !tool_start(mut out,call.id,call.name,call.arguments) { return .Err("cannot publish web agent tool activity") }
                     let mcp_req = "{\"name\":${std.json.encode(call.name)},\"arguments\":${call.arguments}}"
                     let mcp_res = mcp_async(watcher, "call", mcp_req, mut out)?
@@ -378,4 +421,12 @@ test "provider wire keeps installed instructions and a matched native result" {
     let result = messages.index(3)?
     assert result.field("role")?.as_str()? == "tool" && result.field("tool_call_id")?.as_str()? == "native-a"
     assert result.field("content")?.as_str()? == "real scoped result"
+}
+
+test "filter_tool_defs intersects definitions with skill allowed-tools" {
+    let defs = r#"[{"type":"function","function":{"name":"read_file","parameters":{"type":"object"}}},{"type":"function","function":{"name":"grep","parameters":{"type":"object"}}}]"#
+    let only_read = filter_tool_defs(defs, ["read_file", "missing"]).value()?
+    assert only_read.contains("\"read_file\"") && !only_read.contains("\"grep\"")
+    let none = filter_tool_defs(defs, []).value()?
+    assert none == "[]"
 }

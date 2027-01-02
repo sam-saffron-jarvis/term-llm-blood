@@ -56,6 +56,46 @@ priv fn manifest_description(text: str) -> str {
     out.trim().clone()
 }
 
+priv fn parse_allowed_tools(value: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    match value.kind()? {
+        .Null => return out,
+        .Str => {
+            let raw = value.as_str()?
+            if raw.contains(",") {
+                for part in raw.split(",") {
+                    let t = part.trim()
+                    if !t.is_empty() { out.push(t.clone()) }
+                }
+            } else {
+                let start: u64 = 0
+                let i: u64 = 0
+                while i < raw.len() {
+                    let b = raw.byte(i)
+                    let ws = b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0b || b == 0x0c
+                    if ws {
+                        if i > start { out.push(raw[start..i].clone()) }
+                        start = i + 1
+                    }
+                    i += 1
+                }
+                if i > start { out.push(raw[start..i].clone()) }
+            }
+            return out
+        },
+        .Array => {
+            let cur = value.clone()
+            while (cur.next_elem()?) is .Some(item) {
+                if item.kind()? == .Str {
+                    out.push(item.as_str()?.clone())
+                }
+            }
+            return out
+        },
+        _ => return out,
+    }
+}
+
 priv fn manifest_metadata(directory: str, source: str, json: str, body: str) -> Result<agents.profile.SkillDoc,str> fails { std.json.Bad } {
     let fields = std.json.Cursor.new(json)
     if fields.kind()? != .Object { return .Err("SKILL.md frontmatter must be a map") }
@@ -87,7 +127,11 @@ priv fn manifest_metadata(directory: str, source: str, json: str, body: str) -> 
                 else { "unsupported skill context; only main is available" }
             },
             "agent" | "model" => "unsupported skill agent/model override",
-            "allowed-tools" => "unsupported skill allowed-tools restriction",
+            "allowed-tools" => {
+                doc.allowed_tools_present = true
+                doc.allowed_tools = parse_allowed_tools(value)?
+                ""
+            },
             "code-mode" => { let parsed = code_manifest(value)?; doc.code = parsed?; "" },
             "tools" | "custom-tools" | "script" | "scripts" | "mcp" | "code" => "unsupported skill tool, script, MCP, or code requirement",
             _ => "unsupported SKILL.md frontmatter field; use instruction-only skill metadata",
@@ -138,9 +182,24 @@ test "instruction-only skills are main-context and invocable by default" {
 }
 
 test "skill invocation visibility never masks unsupported capabilities" {
-    let metadata = "{\"name\":\"demo\",\"description\":\"Hello\\u001b\\nthere\",\"user-invocable\":false,\"disable-model-invocation\":true,\"allowed-tools\":[]}"
+    let metadata = "{\"name\":\"demo\",\"description\":\"Hello\\u001b\\nthere\",\"user-invocable\":false,\"disable-model-invocation\":true,\"agent\":\"reviewer\"}"
     let .Ok(doc) = manifest_metadata("demo", "user", metadata, "never activated")? else { assert false; return }
     assert doc.description == "Hello there" && !doc.user_invocable && !doc.model_invocable
-    assert doc.unsupported.contains("allowed-tools") && doc.body.is_empty()
+    assert doc.unsupported.contains("agent") && doc.body.is_empty()
     assert manifest_metadata("shadow", "user", metadata, "")?.is_err()
+}
+
+test "allowed-tools parses omitted, empty, space, comma, and list formats" {
+    let .Ok(omitted) = manifest_metadata("demo", "user", r#"{"name":"demo","description":"D"}"#, "Body")? else { assert false; return }
+    assert !omitted.allowed_tools_present && omitted.allowed_tools.is_empty() && omitted.body == "Body"
+    let .Ok(empty_arr) = manifest_metadata("demo", "user", r#"{"name":"demo","description":"D","allowed-tools":[]}"#, "Body")? else { assert false; return }
+    assert empty_arr.allowed_tools_present && empty_arr.allowed_tools.is_empty() && empty_arr.unsupported.is_empty() && empty_arr.body == "Body"
+    let .Ok(empty_str) = manifest_metadata("demo", "user", r#"{"name":"demo","description":"D","allowed-tools":""}"#, "Body")? else { assert false; return }
+    assert empty_str.allowed_tools_present && empty_str.allowed_tools.is_empty()
+    let .Ok(spaces) = manifest_metadata("demo", "user", r#"{"name":"demo","description":"D","allowed-tools":"read_file  grep\tglob"}"#, "Body")? else { assert false; return }
+    assert spaces.allowed_tools_present && spaces.allowed_tools.len() == 3 && spaces.allowed_tools[0] == "read_file" && spaces.allowed_tools[1] == "grep" && spaces.allowed_tools[2] == "glob"
+    let .Ok(commas) = manifest_metadata("demo", "user", r#"{"name":"demo","description":"D","allowed-tools":"read_file, grep, "}"#, "Body")? else { assert false; return }
+    assert commas.allowed_tools_present && commas.allowed_tools.len() == 2 && commas.allowed_tools[0] == "read_file" && commas.allowed_tools[1] == "grep"
+    let .Ok(list) = manifest_metadata("demo", "user", r#"{"name":"demo","description":"D","allowed-tools":["read_file","web_search"]}"#, "Body")? else { assert false; return }
+    assert list.allowed_tools_present && list.allowed_tools.len() == 2 && list.allowed_tools[0] == "read_file" && list.allowed_tools[1] == "web_search"
 }
