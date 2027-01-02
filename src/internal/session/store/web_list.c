@@ -46,7 +46,10 @@ static size_t append_category_filter(char *sql, size_t cap, size_t pos, json_t *
     return pos;
 }
 
-json_t *db_web_list_filtered(sqlite3 *db, json_t *arg) {
+// `binding` names the agent, root and workspace a pinned server owns; NULL means
+// an unpinned one. Ownership is part of the query so that LIMIT counts only
+// rows the caller may see.
+json_t *db_web_list_filtered(sqlite3 *db, json_t *arg, json_t *binding) {
     int archived = arg && json_is_true(json_object_get(arg, "archived"));
     int sidebar_vis = arg && json_is_true(json_object_get(arg, "sidebar_visible"));
     const char *project_id = arg ? json_string_value(json_object_get(arg, "project_id")) : NULL;
@@ -64,7 +67,7 @@ json_t *db_web_list_filtered(sqlite3 *db, json_t *arg) {
         lim = 205;
 
     char sql[4096];
-    const char *tbinds[12];
+    const char *tbinds[16];
     int ntbind = 0;
     int has_ids = ids_json && *ids_json;
     int n = snprintf(sql, sizeof sql,
@@ -112,6 +115,14 @@ json_t *db_web_list_filtered(sqlite3 *db, json_t *arg) {
             tbinds[ntbind++] = cur_act;
             tbinds[ntbind++] = cur_act;
         }
+    }
+    pos += (size_t)snprintf(sql + pos, sizeof sql - pos,
+        " AND COALESCE((SELECT value FROM main.metadata WHERE key='blood.web.root.'||s.id),'')=?%s",
+        binding ? " AND s.origin='web' AND s.agent=? AND s.cwd=?" : "");
+    tbinds[ntbind++] = binding ? json_string_value(json_object_get(binding, "root")) : "";
+    if (binding) {
+        tbinds[ntbind++] = json_string_value(json_object_get(binding, "agent"));
+        tbinds[ntbind++] = json_string_value(json_object_get(binding, "workspace"));
     }
     pos += (size_t)snprintf(sql + pos, sizeof sql - pos,
         " ORDER BY pinned DESC,pin_rank ASC,rtrim(activity,'Z') DESC,s.number DESC,s.id DESC LIMIT %d"
@@ -163,10 +174,6 @@ json_t *db_web_list_filtered(sqlite3 *db, json_t *arg) {
         return rows;
     json_decref(rows);
     return NULL;
-}
-
-json_t *db_web_list(sqlite3 *db) {
-    return db_web_list_filtered(db, NULL);
 }
 
 #define WEB_SEARCH_VISIBLE                                                                             \

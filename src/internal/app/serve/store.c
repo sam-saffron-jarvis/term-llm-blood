@@ -177,7 +177,7 @@ done:
 static int owned_search(const char *id, int allow_archived);
 
 static json_t *list(json_t *arg) {
-    json_t *rows = db_web_list_filtered(db, arg);
+    json_t *rows = db_web_list_filtered(db, arg, binding);
     if (!rows)
         return NULL;
     int allow_archived = arg && (json_is_true(json_object_get(arg, "archived")) ||
