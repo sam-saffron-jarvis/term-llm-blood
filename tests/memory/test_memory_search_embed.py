@@ -507,8 +507,185 @@ def test_cross_binary_embedding_interchange(binary: str):
             assert len(bl_hits) >= 1 and bl_hits[0]['path'] == 'pets/pup.md', bl_hits
 
 
+def encode_go_f64_blob(vec: list[float]) -> tuple[bytes, list[float], float, float]:
+    """Encode float64 vector in Go's exact tllmf64\\x01 binary wire format + search metadata."""
+    buf = bytearray(b'tllmf64\x01')
+    buf.extend(struct.pack('<I', len(vec)))
+    buf.extend(struct.pack(f'<{len(vec)}d', *vec))
+    prefix = [vec[i] if i < len(vec) else 0.0 for i in range(8)]
+    vec_norm = math.sqrt(sum(v * v for v in vec))
+    tail_norm = math.sqrt(sum(v * v for v in vec[8:]))
+    return bytes(buf), prefix, tail_norm, vec_norm
+
+
+def test_large_store_2000_fragments_1536_dims(binary: str):
+    """2,050 fragments x 1,536-dim vectors must succeed via paged scan and match Go path order."""
+    dims = 1536
+    query_vec = [0.0] * dims
+    query_vec[0] = 1.0
+
+    class ScaleEmbedServer(FakeEmbedServer):
+        def __enter__(self):
+            parent = self
+
+            class Handler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, fmt, *args):
+                    pass
+
+                def do_POST(self):
+                    length = int(self.headers.get('Content-Length', '0'))
+                    body = json.loads(self.rfile.read(length).decode('utf-8'))
+                    if self.path.endswith('/chat/completions'):
+                        self.send_response(200)
+                        self.send_header('Content-Type', 'text/event-stream')
+                        self.end_headers()
+                        for chunk in (
+                            {'id': 'c1', 'object': 'chat.completion.chunk', 'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': 'done'}, 'finish_reason': None}]},
+                            {'id': 'c1', 'object': 'chat.completion.chunk', 'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}]},
+                        ):
+                            self.wfile.write(f'data: {json.dumps(chunk)}\n\n'.encode('utf-8'))
+                        self.wfile.write(b'data: [DONE]\n\n')
+                        self.wfile.flush()
+                        return
+                    parent.embed_requests.append(body)
+                    inputs = body.get('input', [])
+                    if isinstance(inputs, str):
+                        inputs = [inputs]
+                    data = [
+                        {'object': 'embedding', 'index': i, 'embedding': query_vec}
+                        for i in range(len(inputs))
+                    ]
+                    payload = json.dumps({
+                        'object': 'list',
+                        'model': body.get('model', 'fake-embed-1'),
+                        'data': data,
+                    }).encode('utf-8')
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_header('Content-Length', str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+
+            self.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+            port = self.server.server_address[1]
+            self.base_url = f'http://127.0.0.1:{port}/v1'
+            self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+            self.thread.start()
+            return self
+
+    def make_unit_vec(cos_sim: float, orth_idx: int) -> list[float]:
+        v = [0.0] * dims
+        v[0] = cos_sim
+        rem = math.sqrt(max(0.0, 1.0 - cos_sim * cos_sim))
+        v[orth_idx] = rem
+        return v
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        cfg = root / 'cfg' / 'term-llm' / 'config.yaml'
+        mem_db = root / 'memory.db'
+        sess_db = root / 'sessions.db'
+        make_sessions_db(sess_db)
+
+        # Initialize v12 schema via CLI, then bulk-populate 2,050 fragments x 1,536-dim vectors.
+        run_cmd(
+            binary, root, 'memory', 'fragments', 'add',
+            '--db', str(mem_db), '--agent', 'alpha',
+            'seed/init.md', '--content', 'Initial seed fragment.',
+        )
+
+        # Special high-scoring fragments (>0.35), placed across early/middle/late rowids,
+        # with distinct scores so Go's MMR ordering is 100% deterministic.
+        special = {
+            10: ('top/rank1.md', make_unit_vec(0.96, 100), '2026-06-01T10:00:00Z'),
+            750: ('top/rank2.md', make_unit_vec(0.92, 200), '2026-06-01T08:00:00Z'),
+            1400: ('top/rank3.md', make_unit_vec(0.88, 201), '2026-06-02T12:00:00Z'),
+            1800: ('top/rank4.md', make_unit_vec(0.84, 300), '2026-06-01T09:00:00Z'),
+            1950: ('top/rank5.md', make_unit_vec(0.78, 400), '2026-06-01T09:00:00Z'),
+            2040: ('top/rank6.md', make_unit_vec(0.72, 500), '2026-06-01T09:00:00Z'),
+        }
+        # Pre-build a few reusable background blobs (cosine ~0.10..0.30) to keep setup fast (<0.5s).
+        bg_blobs = [encode_go_f64_blob(make_unit_vec(0.10 + (k % 10) * 0.02, 16 + (k % 1500))) for k in range(20)]
+
+        conn = sqlite3.connect(str(mem_db))
+        frag_rows = []
+        emb_rows = []
+        for i in range(2050):
+            fid = f'scale-frag-{i:04d}'
+            if i in special:
+                path, vec, ts = special[i]
+                blob, prefix, tail_norm, vec_norm = encode_go_f64_blob(vec)
+            else:
+                path = f'bulk/item-{i:04d}.md'
+                ts = '2026-05-01T00:00:00Z'
+                blob, prefix, tail_norm, vec_norm = bg_blobs[i % len(bg_blobs)]
+            content = f'Bulk synthetic note number {i} unrelated to query words.'
+            frag_rows.append((fid, 'alpha', path, content, 'mine', ts, ts, 1.0, 0))
+            emb_rows.append((
+                fid, 'localemb', 'fake-embed-1', dims, blob,
+                prefix[0], prefix[1], prefix[2], prefix[3],
+                prefix[4], prefix[5], prefix[6], prefix[7],
+                tail_norm, vec_norm, ts,
+            ))
+        conn.executemany(
+            'INSERT INTO memory_fragments(id, agent, path, content, source, created_at, updated_at, decay_score, pinned) '
+            'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            frag_rows,
+        )
+        conn.executemany(
+            'INSERT INTO memory_embeddings(fragment_id, provider, model, dimensions, vector, '
+            'search_prefix_0, search_prefix_1, search_prefix_2, search_prefix_3, '
+            'search_prefix_4, search_prefix_5, search_prefix_6, search_prefix_7, '
+            'search_tail_norm, search_vector_norm, embedded_at) '
+            'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            emb_rows,
+        )
+        conn.commit()
+        conn.close()
+
+        with ScaleEmbedServer() as srv:
+            write_config(cfg, srv.base_url, default_embed='localemb')
+            res = run_cmd(
+                binary, root, 'memory', 'search',
+                '--db', str(mem_db), '--agent', 'alpha',
+                '--embed-provider', 'localemb', '--limit', '6', '--json',
+                'completely orthogonal probe',
+            )
+            hits = json.loads(res.stdout)
+            paths = [h['path'] for h in hits]
+            assert len(hits) == 6, hits
+            assert all(h['score'] >= 0.35 for h in hits), hits
+            assert paths[0] == 'top/rank1.md', paths
+            assert set(paths) == {
+                'top/rank1.md', 'top/rank2.md', 'top/rank3.md',
+                'top/rank4.md', 'top/rank5.md', 'top/rank6.md',
+            }, paths
+
+            go_bin = os.environ.get('GO_TERM_LLM', '')
+            if go_bin and Path(go_bin).is_file() and Path(binary).resolve() != Path(go_bin).resolve():
+                go_res = run_cmd(
+                    go_bin, root, 'memory', 'search',
+                    '--db', str(mem_db), '--agent', 'alpha',
+                    '--embed-provider', 'localemb', '--limit', '6', '--json',
+                    'completely orthogonal probe',
+                )
+                go_hits = json.loads(go_res.stdout)
+                go_paths = [h['path'] for h in go_hits]
+                assert paths == go_paths, f'Blood vs Go path order mismatch on 2050x1536 store: {paths} != {go_paths}'
+
+            # Also verify `memory mine --embed-provider localemb` embeds the 1 unembedded seed fragment
+            # without overflowing the SQLite reply buffer on a 2,051-fragment store.
+            mine_res = run_cmd(
+                binary, root, 'memory', 'mine',
+                '--db', str(mem_db), '--session-db', str(sess_db),
+                '--embed-provider', 'localemb',
+            )
+            assert 'embedded 1 fragments' in mine_res.stdout, (mine_res.stdout, mine_res.stderr)
+
+
 if __name__ == '__main__':
     binary = str(Path(sys.argv[1]).resolve())
     test_mine_embed_and_hybrid_search(binary)
     test_cross_binary_embedding_interchange(binary)
+    test_large_store_2000_fragments_1536_dims(binary)
     print('OK: memory mine --embed/--embed-provider and memory search hybrid BM25+vector+MMR')

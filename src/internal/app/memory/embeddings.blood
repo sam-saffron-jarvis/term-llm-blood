@@ -203,10 +203,23 @@ needs { config.Yaml, agents.profile.Native, std.sys.Env, std.sys.Fs } {
 pub fn get_fragments_needing_embedding(mem_db: str, agent: str, provider: str, model: str) -> Result<Vec<Fragment>, str>
 needs { SqlNative } {
     let ag = agent.trim()
-    let sql = "SELECT f.rowid, f.id, f.agent, f.path, f.content, f.source, f.created_at, f.updated_at, COALESCE(f.accessed_at,'') AS accessed_at, f.access_count, f.decay_score, f.pinned FROM memory_fragments f LEFT JOIN memory_embeddings e ON e.fragment_id = f.id AND e.provider = ?1 AND e.model = ?2 WHERE e.fragment_id IS NULL AND (?3 = '' OR f.agent = ?3) ORDER BY f.updated_at DESC"
-    let params = "[${std.json.encode(provider.trim())},${std.json.encode(model.trim())},${std.json.encode(ag)}]"
-    let res = sql_batch(mem_db, "memory_ro", [SqlStmt { sql, params_json: params }])?
-    decode_fragments_list_json(res[0].rows_json) catch { _ => .Err("decode fragments needing embedding failed") }
+    let prov = provider.trim()
+    let mod = model.trim()
+    let all: Vec<Fragment> = []
+    let last_rowid: i64 = 0
+    let page_limit: i64 = 128
+    while true {
+        let sql = "SELECT f.rowid, f.id, f.agent, f.path, f.content, f.source, f.created_at, f.updated_at, COALESCE(f.accessed_at,'') AS accessed_at, f.access_count, f.decay_score, f.pinned FROM memory_fragments f LEFT JOIN memory_embeddings e ON e.fragment_id = f.id AND e.provider = ?1 AND e.model = ?2 WHERE e.fragment_id IS NULL AND (?3 = '' OR f.agent = ?3) AND f.rowid > ?4 ORDER BY f.rowid ASC LIMIT ?5"
+        let params = "[${std.json.encode(prov)},${std.json.encode(mod)},${std.json.encode(ag)},$last_rowid,$page_limit]"
+        let res = sql_batch(mem_db, "memory_ro", [SqlStmt { sql, params_json: params }], 4 * 1024 * 1024)?
+        let page = (decode_fragments_list_json(res[0].rows_json) catch { _ => return .Err("decode fragments needing embedding failed") })?
+        if page.is_empty() { break }
+        let page_len = page.len().to_i64()
+        last_rowid = page[page.len() - 1].rowid
+        for f in page { all.push(f.clone()) }
+        if page_len < page_limit { break }
+    }
+    .Ok(move all)
 }
 
 priv fn decode_fragments_list_json(raw: str) -> Result<Vec<Fragment>, str> fails { std.json.Bad } {
@@ -298,6 +311,107 @@ priv fn decode_embeddings_map(raw: str) -> Result<Map<str, Vec<f64>>, str> fails
     .Ok(move out)
 }
 
+priv struct VectorHit {
+    id: str = "",
+    updated_ns: i64 = 0,
+    path: str = "",
+    score: f64 = 0.0,
+    vector: Vec<f64> = [],
+}
+
+/// Exact Go tie-break: higher score wins; equal score prefers newer updated_at,
+/// then lexicographically smaller path/id for deterministic order.
+priv fn vector_hit_better(a: VectorHit, b: VectorHit) -> bool {
+    if a.score != b.score {
+        return a.score > b.score
+    }
+    if a.updated_ns != b.updated_ns {
+        return a.updated_ns > b.updated_ns
+    }
+    if a.path != b.path {
+        return a.path < b.path
+    }
+    a.id < b.id
+}
+
+/// Insert `cand` into sorted top-`lim` hits, evicting the worst hit if full.
+/// Only moves lightweight indices among at most `lim` (<=24) entries.
+priv fn insert_top_hit(mut top: Vec<VectorHit>, move cand: VectorHit, lim: u64) {
+    let n = top.len()
+    if n >= lim && !vector_hit_better(cand, top[n - 1]) {
+        return
+    }
+    let pos: u64 = n
+    while pos > 0 && vector_hit_better(cand, top[pos - 1]) {
+        pos -= 1
+    }
+    if n < lim {
+        top.push(move cand)
+        let k = top.len() - 1
+        while k > pos {
+            let tmp = top[k - 1].clone()
+            top[k - 1] = top[k].clone()
+            top[k] = move tmp
+            k -= 1
+        }
+    } else {
+        let k = n - 1
+        while k > pos {
+            top[k] = top[k - 1].clone()
+            k -= 1
+        }
+        top[pos] = move cand
+    }
+}
+
+priv fn scan_vector_page(raw: str, query_vec: [f64], mut top: Vec<VectorHit>, lim: u64) -> (i64, i64) fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(raw)
+    let count: i64 = 0
+    let last_rowid: i64 = 0
+    while (cur.next_elem()?) is .Some(row) {
+        count += 1
+        let rid = json_i64_or(row, "rowid", 0)
+        if rid > last_rowid { last_rowid = rid }
+        let .Some(vec) = decode_vector_from_row(row, "vector") else { continue }
+        if vec.len() != query_vec.len() { continue }
+        let sim = cosine_similarity(query_vec, vec.view_of())
+        let updated_s = json_str_or(row, "updated_at")
+        let updated_ns = parse_timestamp_ns(updated_s) ?? 0
+        let hit = VectorHit {
+            id: json_str_or(row, "id"),
+            updated_ns,
+            path: json_str_or(row, "path"),
+            score: sim,
+            vector: move vec,
+        }
+        insert_top_hit(mut top, move hit, lim)
+    }
+    (count, last_rowid)
+}
+
+priv fn get_fragments_by_ids(mem_db: str, ids: [str]) -> Result<Map<str, Fragment>, str> needs { SqlNative } {
+    let out: Map<str, Fragment> = Map.new()
+    if ids.is_empty() { return .Ok(move out) }
+    let placeholders = ""
+    let params = "["
+    for i in 0..ids.len() {
+        if i > 0 {
+            placeholders.push(",")
+            params.push(",")
+        }
+        placeholders.push("?${i + 1}")
+        params.push(std.json.encode(ids[i]))
+    }
+    params.push("]")
+    let sql = "SELECT rowid, id, agent, path, content, source, created_at, updated_at, COALESCE(accessed_at,'') AS accessed_at, access_count, decay_score, pinned FROM memory_fragments WHERE id IN ($placeholders)"
+    let res = sql_batch(mem_db, "memory_ro", [SqlStmt { sql, params_json: params }], 4 * 1024 * 1024)?
+    let frags = (decode_fragments_list_json(res[0].rows_json) catch { _ => return .Err("decode fragments by id failed") })?
+    for f in frags {
+        out.insert(f.id.clone(), f.clone())
+    }
+    .Ok(move out)
+}
+
 pub fn vector_search(
     mem_db: str,
     agent: str,
@@ -308,68 +422,57 @@ pub fn vector_search(
 ) -> Result<Vec<ScoredFragment>, str> needs { SqlNative } {
     if query_vec.is_empty() { return .Err("query vector cannot be empty") }
     let lim = if limit <= 0 { 24 } else { limit }
+    let lim_u = lim.to_u64()
     let ag = agent.trim()
+    let prov = provider.trim()
+    let mod = model.trim()
     let dims = query_vec.len().to_i64()
-    let sql = "SELECT f.id, f.agent, f.path, f.content, f.source, f.created_at, f.updated_at, COALESCE(f.accessed_at,'') AS accessed_at, f.access_count, f.decay_score, f.pinned, e.vector FROM memory_embeddings e JOIN memory_fragments f ON f.id = e.fragment_id WHERE e.provider = ?1 AND e.model = ?2 AND e.dimensions = ?3 AND (?4 = '' OR f.agent = ?4)"
-    let params = "[${std.json.encode(provider.trim())},${std.json.encode(model.trim())},$dims,${std.json.encode(ag)}]"
-    let res = sql_batch(mem_db, "memory_ro", [SqlStmt { sql, params_json: params }], 16 * 1024 * 1024)?
-    let scored = decode_vector_candidates(res[0].rows_json, query_vec) catch {
-        _ => return .Err("decode vector candidates failed"),
-    }
-    // Sort by cosine score DESC, updated_at DESC, path ASC.
-    for i in 1..scored.len() {
-        let cur = scored[i].clone()
-        let j = i
-        while j > 0 {
-            let prev = scored[j - 1]
-            let diff = prev.score - cur.score
-            let swap = if std.f64.abs(diff) < 1e-12 {
-                prev.path > cur.path
-            } else {
-                prev.score < cur.score
-            }
-            if swap {
-                scored[j] = scored[j - 1].clone()
-                j -= 1
-            } else {
-                break
-            }
-        }
-        scored[j] = move cur
-    }
-    if scored.len().to_i64() > lim {
-        let trimmed: Vec<ScoredFragment> = []
-        for i in 0..lim.to_u64() { trimmed.push(scored[i].clone()) }
-        return .Ok(move trimmed)
-    }
-    .Ok(move scored)
-}
 
-priv fn decode_vector_candidates(raw: str, query_vec: [f64]) -> Vec<ScoredFragment> fails { std.json.Bad } {
-    let cur = std.json.Cursor.new(raw)
+    // Bound per-page reply size regardless of vector dimensionality (~2.4 MB max for 1536 dims).
+    let raw_page = 150000 / (if dims > 0 { dims } else { 1 })
+    let page_limit: i64 = if raw_page < 8 { 8 } else if raw_page > 200 { 200 } else { raw_page }
+
+    let top: Vec<VectorHit> = []
+    let last_rowid: i64 = 0
+    while true {
+        let sql = "SELECT f.rowid, f.id, f.updated_at, f.path, e.vector FROM memory_embeddings e JOIN memory_fragments f ON f.id = e.fragment_id WHERE e.provider = ?1 AND e.model = ?2 AND e.dimensions = ?3 AND (?4 = '' OR f.agent = ?4) AND f.rowid > ?5 ORDER BY f.rowid ASC LIMIT ?6"
+        let params = "[${std.json.encode(prov)},${std.json.encode(mod)},$dims,${std.json.encode(ag)},$last_rowid,$page_limit]"
+        let res = sql_batch(mem_db, "memory_ro", [SqlStmt { sql, params_json: params }], 8 * 1024 * 1024)?
+        let (count, next_rowid) = scan_vector_page(res[0].rows_json, query_vec, mut top, lim_u) catch {
+            _ => return .Err("decode vector candidates failed"),
+        }
+        if count == 0 || next_rowid <= last_rowid || count < page_limit {
+            break
+        }
+        last_rowid = next_rowid
+    }
+
+    if top.is_empty() { return .Ok([]) }
+    let ids: Vec<str> = []
+    for h in top { ids.push(h.id.clone()) }
+    let by_id = get_fragments_by_ids(mem_db, ids.view_of())?
+
     let out: Vec<ScoredFragment> = []
-    while (cur.next_elem()?) is .Some(row) {
-        let .Some(vec) = decode_vector_from_row(row, "vector") else { continue }
-        if vec.len() != query_vec.len() { continue }
-        let sim = cosine_similarity(query_vec, vec.view_of())
+    for h in top {
+        let .Some(f) = by_id.lookup(h.id) else { continue }
         out.push(ScoredFragment {
-            id: json_str_or(row, "id"),
-            agent: json_str_or(row, "agent"),
-            path: json_str_or(row, "path"),
-            content: json_str_or(row, "content"),
-            source: json_str_or(row, "source"),
-            created_at: json_str_or(row, "created_at"),
-            updated_at: json_str_or(row, "updated_at"),
-            accessed_at: json_str_or(row, "accessed_at"),
-            access_count: json_i64_or(row, "access_count", 0),
-            decay_score: json_f64_or(row, "decay_score", 1.0),
-            pinned: json_bool_or(row, "pinned", false),
+            id: f.id.clone(),
+            agent: f.agent.clone(),
+            path: f.path.clone(),
+            content: f.content.clone(),
+            source: f.source.clone(),
+            created_at: f.created_at.clone(),
+            updated_at: f.updated_at.clone(),
+            accessed_at: f.accessed_at.clone(),
+            access_count: f.access_count,
+            decay_score: f.decay_score,
+            pinned: f.pinned,
             snippet: "",
-            score: sim,
-            vector: move vec,
+            score: h.score,
+            vector: h.vector.clone(),
         })
     }
-    out
+    .Ok(move out)
 }
 
 pub fn search_bm25_scored(mem_db: str, query: str, limit: i64, agent: str) -> Result<Vec<ScoredFragment>, str>
@@ -501,4 +604,16 @@ test "binary embedding vector codec roundtrips IEEE-754 float64 values with Go m
     assert std.f64.abs(dec[1] - (-0.5)) < 1e-12
     assert std.f64.abs(dec[2] - 1.0) < 1e-12
     assert std.f64.abs(dec[3] - 0.125) < 1e-12
+}
+
+test "insert_top_hit orders by score desc then newest updated_at then path asc" {
+    let top: Vec<VectorHit> = []
+    insert_top_hit(mut top, VectorHit { id: "a", updated_ns: 100, path: "a.md", score: 0.9 }, 3)
+    insert_top_hit(mut top, VectorHit { id: "b", updated_ns: 300, path: "z.md", score: 0.9 }, 3)
+    insert_top_hit(mut top, VectorHit { id: "c", updated_ns: 200, path: "m.md", score: 0.9 }, 3)
+    insert_top_hit(mut top, VectorHit { id: "d", updated_ns: 50, path: "top.md", score: 0.95 }, 3)
+    assert top.len() == 3
+    assert top[0].path == "top.md"
+    assert top[1].path == "z.md"
+    assert top[2].path == "m.md"
 }
