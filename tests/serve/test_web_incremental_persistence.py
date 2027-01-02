@@ -450,12 +450,58 @@ def check_timeout_preserves_progress(binary):
             stop_proc(proc, log)
 
 
+def check_single_row_turn_keeps_tool_steps(binary):
+    """Blood once saved a tool turn as one assistant row, with its rounds only in metadata.
+
+    Such a chat must still show its tool steps and send them to the model.
+    Go never wrote that layout, so this case runs on Blood only.
+    """
+    step = {'i': 0}
+    seen = []
+
+    def handle(body, _path):
+        i = step['i']
+        step['i'] += 1
+        seen.append(body.get('messages') or [])
+        return ('tool', 'c-old', 'read_file', {'path': str(note)}) if i == 0 else 'DONE'
+
+    with ScriptedProvider(handle) as peer, Fixture(enabled=('read_file',)) as fx:
+        note = fx.workspace / 'n.txt'
+        note.write_text('NOTE\n', encoding='utf-8')
+        write_provider_config(fx, peer)
+        flags = ['--default-agent', fx.agent, '--yolo', '--no-projects']
+        proc, log, srv = launch_unpinned(fx, binary, flags, auth=True)
+        try:
+            sid = send_stream(srv.url, '', fx.token, 'T1', agent=fx.agent, cid='o1')['sid']
+            wait_state(srv.url, sid, fx.token, False)
+            stop_proc(proc, log)
+            with closing(sqlite3.connect(str(next(fx.root.rglob('sessions.db'))))) as conn:
+                gone = conn.execute("DELETE FROM messages WHERE role = 'tool' OR parts LIKE '%tool_call%'").rowcount
+                conn.commit()
+            assert gone == 2, gone
+            proc, log, srv = launch_unpinned(fx, binary, flags, auth=True)
+            _, doc = req_json('GET', f'{srv.url}/v1/sessions/{sid}/messages', fx.token, sid)
+            assert summarize_bodies(doc) == [
+                ('user', [('text', 'T1')]),
+                ('assistant', [('tool_activity', 'read_file'), ('text', 'DONE')]),
+            ], doc
+            state = wait_state(srv.url, sid, fx.token, False)
+            seen.clear()
+            send_stream(srv.url, sid, fx.token, 'T2', prev=state['lastResponseId'], cid='o2')
+            roles = [role for role, _ in summarize_history(seen[0])]
+            assert roles == ['user', 'assistant', 'tool', 'assistant', 'user'], seen[0]
+        finally:
+            stop_proc(proc, log)
+
+
 def main():
     binary = str(Path(sys.argv[1]).resolve())
     for mode in ('done', 'stop', 'kill'):
         check_done_stop_kill(binary, mode)
     check_first_message_failure(binary)
     check_timeout_preserves_progress(binary)
+    if Path(binary).resolve() != Path(os.environ.get('GO_TERM_LLM', '')).resolve():
+        check_single_row_turn_keeps_tool_steps(binary)
     print('OK: web turns persist incrementally across done, stop, kill, first-turn failure, timeout, and retries')
 
 
