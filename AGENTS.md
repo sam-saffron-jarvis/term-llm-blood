@@ -79,13 +79,13 @@ the schema) instead of editing them.
 ## Build and test
 
 ```sh
-make                                # build ./term-llm, nothing else
+make                                # refresh web assets via Vite, build ./term-llm
 make test                           # native Blood tests, then every CLI test
 make test ARGS="tests/proxy"        # CLI tests for one area
 make test ARGS="-k bedrock"         # CLI tests by file name
 make layout                         # file placement, includes and doc paths
 make verify                         # layout, then everything in make test
-make frontend                       # build local frontend/ via Vite and embed assets
+make frontend                       # full web build: chat, hub, proxy and type-check
 make update-web                     # mirror web UI from ../term-llm and build here
 ```
 

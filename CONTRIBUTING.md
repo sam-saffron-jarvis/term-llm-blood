@@ -58,10 +58,15 @@ The embedded agent profiles are generated from Go's built-in agents by
 `scripts/generate/builtin_agents.py`; refresh them from the latest Go. The browser UI source
 (`frontend/`), static shell (`src/internal/serveui/static/`), and shared emoji
 catalog (`src/internal/emoji/catalog.json`) are mirrored directly in this
-repository so Vite builds and frontend tests run standalone here. Normal builds
-use the checked-in `src/internal/serveui/assets.inc`.
+repository so Vite builds and frontend tests run standalone here.
 
-To build the web UI locally and refresh `src/internal/serveui/assets.inc` and
+`make` runs the Vite chat build first, so the binary always embeds the current
+`frontend/`. This needs Node 24 or newer and npm; the first run, and any run after
+the package files change, downloads dependencies with `npm ci`. Commit
+`src/internal/serveui/assets.inc` and `licenses/WEB-NOTICES.md` if they change.
+`./scripts/build.sh` skips this step and uses the checked-in assets.
+
+To run the full web build (chat, hub, proxy and type-check) and refresh `src/internal/serveui/assets.inc` and
 [frontend dependency notices](licenses/WEB-NOTICES.md):
 
 ```sh

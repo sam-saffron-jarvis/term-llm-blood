@@ -5,15 +5,22 @@ FRONTEND_STAMP := frontend/node_modules/.term-llm-install-stamp
 override BLOOD := $(if $(findstring /,$(BLOOD)),$(abspath $(BLOOD)),$(BLOOD))
 export BLOOD
 
-.PHONY: build fetch test layout verify frontend frontend-deps frontend-check update-web
+.PHONY: build fetch web-assets test layout verify frontend frontend-deps frontend-check update-web
 
 # Always run scripts/build.sh; Blood's own cache handles incremental builds.
-build: fetch
-	./scripts/build.sh
+build: fetch web-assets
+	@./scripts/build.sh
 
 # Only reach for the network when the locked packages are not provisioned yet.
 fetch:
-	@cd src && { "$(BLOOD)" pkg fetch --frozen >/dev/null 2>&1 || "$(BLOOD)" pkg fetch; }
+	@cd src && { "$(BLOOD)" pkg fetch --frozen >/dev/null 2>&1 || \
+		{ echo "Fetching Blood packages" >&2; "$(BLOOD)" pkg fetch; }; }
+
+# Rebuild the chat UI with Vite so the binary never embeds a stale one. It takes
+# under a second, and assets.inc is only rewritten when its contents change.
+web-assets: frontend-deps
+	@echo "Building web UI (Vite)" >&2
+	@python3 -B scripts/generate/web_assets.py
 
 # Native Blood tests, then the CLI tests. ARGS narrows the run to matching CLI
 # tests: make test ARGS="tests/proxy". See scripts/test.py --help.
