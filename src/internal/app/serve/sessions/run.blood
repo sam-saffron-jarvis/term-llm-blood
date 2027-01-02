@@ -219,6 +219,9 @@ needs { classify.transport.Native, agents.profile.Native, mcp.Native, config.Yam
         .Ok(v) => move v,
         .Err(e) => return .Err((400, e)),
     }
+    if app.serve.webagents.profile_apply_search(mut selected, agents_state.web_opts, agents_state.config_file) is .Err(e) {
+        return .Err((500, e))
+    }
     selected.tools = match app.serve.webagents.tools_open(selected.names, agents_state.config_file, agents_state.read_dir, selected.provider, selected.model, selected.cfg.base_url) {
         .Ok(v) => move v,
         .Err(e) => return .Err((500, e)),
@@ -237,6 +240,24 @@ needs { classify.transport.Native, agents.profile.Native, mcp.Native, config.Yam
         },
     }
     .Ok(move selected)
+}
+
+priv fn open_search_profile(agents_state: app.serve.webagents.ServerAgents, name: str, model: str, cfg: cmd.CliConfig) -> Result<Option<app.serve.webagents.Profile>, (u64, str)>
+needs { mcp.Native, std.sys.Env, std.sys.Fs } {
+    if agents_state.web_opts.no_search || !agents_state.web_opts.search { return .Ok(.None) }
+    let selected = app.serve.webagents.Profile {
+        key: "", root: "", system: "You are a helpful assistant.", names: "",
+        provider: name.clone(), model: model.clone(), max_turns: 200, cfg: cfg.clone(),
+    }
+    if app.serve.webagents.profile_apply_search(mut selected, agents_state.web_opts, agents_state.config_file) is .Err(e) {
+        return .Err((500, e))
+    }
+    if selected.names.is_empty() && !selected.native_search { return .Ok(.None) }
+    selected.tools = match app.serve.webagents.tools_open(selected.names, agents_state.config_file, agents_state.read_dir, selected.provider, selected.model, selected.cfg.base_url) {
+        .Ok(v) => move v,
+        .Err(e) => return .Err((500, e)),
+    }
+    .Ok(.Some(move selected))
 }
 
 priv fn resolve_swap_target(cfg: cmd.CliConfig, profile: Option<app.serve.webagents.Profile>, chat: Chat, input: Input) -> Result<Option<(str, str, str)>, str> {
@@ -362,26 +383,32 @@ needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, 
             }
             chat.agent.clone()
         }
-        if selector.is_empty() { .None } else {
+        if selector.is_empty() {
+            match open_search_profile(agents_state, name, model, cfg) {
+                .Ok(.Some(selected)) => { dynamic_host = true; .Some(move selected) },
+                .Ok(.None) => .None,
+                .Err((code, msg)) => { error(code, msg); return },
+            }
+        } else {
             match open_turn_profile(agents_state, selector) {
                 .Ok(selected) => { dynamic_host = true; .Some(move selected) },
                 .Err((code, msg)) => { error(code, msg); return },
             }
         }
     }
-    let workspace = if profile is .Some(p) { p.tools.workspace.clone() } else { "" }
+    let workspace = if profile is .Some(p) && !p.key.is_empty() { p.tools.workspace.clone() } else { "" }
     let expected_provider = if profile is .Some(p) { p.provider.clone() } else { name.clone() }
     let expected_model = if profile is .Some(p) { p.model.clone() } else { model.clone() }
     if chat.id.is_empty() {
         chat.provider = expected_provider.clone()
         chat.model = expected_model.clone()
-        if profile is .Some(p) {
+        if profile is .Some(p) && !p.key.is_empty() {
             chat.agent = p.key.clone()
             chat.root = if pinned { p.root.clone() } else { "" }
             chat.workspace = workspace.clone()
         }
     }
-    if (pinned && !app.serve.webagents.profile_binding(profile,chat.agent,chat.root)) || workspace != chat.workspace {
+    if (pinned && !app.serve.webagents.profile_binding(profile,chat.agent,chat.root)) || (!chat.agent.is_empty() && workspace != chat.workspace) {
         error(409,"Session belongs to another agent or workspace"); return
     }
     if chat.incomplete { error(409,"This session's saved tool steps are missing; start a new chat to continue"); return }
