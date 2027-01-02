@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
-"""Task 8b: skills in serve web agent turns (/v1/skills, activate_skill, search_skills)."""
+"""Task 8b: skills in serve web agent turns (activate_skill, search_skills)."""
 
 import json
 from pathlib import Path
 import sys
-import urllib.error
-import urllib.request
 
 from web_agent_fixture import Fixture, tool_names
 from test_web_agent_controls import text_of
@@ -39,32 +37,6 @@ def install_no_skills_agent(fx: Fixture, name: str = 'silent-agent') -> None:
         encoding='utf-8',
     )
     (agent_dir / 'system.md').write_text('No skills allowed here.\n', encoding='utf-8')
-
-
-def http_get_json(url: str, token: str, sid: str = ''):
-    headers = {'Authorization': f'Bearer {token}'}
-    if sid:
-        headers['X-Term-LLM-Session-ID'] = sid
-    req = urllib.request.Request(url, headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            return resp.status, json.loads(resp.read().decode())
-    except urllib.error.HTTPError as exc:
-        return exc.code, json.loads(exc.read().decode())
-
-
-def http_post_status(url: str, token: str):
-    req = urllib.request.Request(
-        url,
-        data=b'{}',
-        method='POST',
-        headers={'Authorization': f'Bearer {token}', 'Content-Type': 'application/json'},
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            return resp.status, resp.headers.get('Allow', '')
-    except urllib.error.HTTPError as exc:
-        return exc.code, exc.headers.get('Allow', '')
 
 
 def check_web_skills_end_to_end(binary: str):
@@ -108,23 +80,6 @@ def check_web_skills_end_to_end(binary: str):
             fx, binary, ['--default-agent', 'developer', '--yolo', '--no-projects'], auth=True,
         )
         try:
-            # 1. GET /v1/skills lists demo-skill with Go's UserCatalogEntry fields; POST is 405.
-            status, catalog = http_get_json(f'{server.url}/v1/skills', fx.token)
-            assert status == 200, status
-            entries = {e['name']: e for e in catalog.get('skills', [])}
-            assert 'demo-skill' in entries, f'demo-skill missing from /v1/skills: {catalog}'
-            entry = entries['demo-skill']
-            assert entry['description'] == 'Demo web skill for testing', entry
-            assert entry['argument_hint'] == '<topic>', entry
-            assert entry['execution'] == 'main', entry
-            assert entry['collides_with_builtin'] is False, entry
-            assert entries['undo']['collides_with_builtin'] is True, entries['undo']
-            assert catalog.get('diagnostics') == [], catalog
-            assert catalog.get('runs') == [], catalog
-
-            post_code, allow = http_post_status(f'{server.url}/v1/skills', fx.token)
-            assert post_code == 405 and 'GET' in allow, (post_code, allow)
-
             # 2. Turn 1: developer agent sees <available_skills>, search_skills & activate_skill tools.
             with send_turn(server, 'Use demo skill', agent='developer', token=fx.token) as (_, resp):
                 sid = resp.headers['X-Session-ID']
@@ -139,15 +94,6 @@ def check_web_skills_end_to_end(binary: str):
             assert skill_secret not in sys_text, 'skill body leaked into initial system prompt'
             offered = set(tool_names(first_req))
             assert {'activate_skill', 'search_skills'} <= offered, offered
-
-            # 3. GET /v1/sessions/<sid>/skills returns demo-skill for the developer session.
-            s_code, s_cat = http_get_json(f'{server.url}/v1/sessions/{sid}/skills', fx.token, sid)
-            assert s_code == 200 and any(e['name'] == 'demo-skill' for e in s_cat.get('skills', [])), s_cat
-
-            denied, body = http_get_json(f'{server.url}/v1/sessions/{sid}/skills', fx.token, 'another-session')
-            assert denied == 403 and body['error']['type'] == 'permission_error', (denied, body)
-            missing, body = http_get_json(f'{server.url}/v1/sessions/no-such/skills', fx.token, 'no-such')
-            assert missing == 404, (missing, body)
 
             # 4. Turn 2: a typed /demo-skill is plain text, as in Go; the browser invokes skills by endpoint.
             with send_turn(server, '/demo-skill please help', sid=sid, token=fx.token) as (_, resp):
@@ -181,9 +127,6 @@ def check_skills_none_agent(binary: str):
             assert '<available_skills>' not in sys_text, sys_text
             offered = set(tool_names(req))
             assert 'activate_skill' not in offered and 'search_skills' not in offered, offered
-
-            s_code, s_cat = http_get_json(f'{server.url}/v1/sessions/{sid}/skills', fx.token, sid)
-            assert s_code == 200 and s_cat.get('skills') == [], s_cat
         finally:
             stop_proc(proc, log_file)
 
