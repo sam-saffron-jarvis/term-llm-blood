@@ -1,0 +1,871 @@
+namespace skills
+
+// `skills new`, `copy`, `path`, `validate`, `edit`, and `--local` / `--source` listing.
+// Mirrors Go cmd/skills.go, internal/skills/registry.go, registry_paths.go, parser.go, and skill.go.
+
+pub struct SkillsManageCfg {
+    pub include_project_skills: bool = false,
+    pub include_ecosystem_paths: bool = false,
+}
+
+pub struct SkillSearchRoot {
+    pub path: str,
+    pub source: str,
+}
+
+pub struct ParsedSkill {
+    pub name: str,
+    pub description: str,
+    pub license: str,
+    pub compatibility: str,
+    pub metadata: Map<str, str>,
+    pub body: str,
+    pub source: str,
+    pub source_path: str,
+}
+
+pub fn get_user_skills_dir() -> Result<str, str> needs { std.sys.Env } {
+    let xdg = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? ""
+    if xdg.starts_with("/") { return .Ok(std.path.join(xdg, "term-llm/skills")) }
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    if home.starts_with("/") { return .Ok(std.path.join(home, ".config/term-llm/skills")) }
+    .Err("cannot resolve user skills directory")
+}
+
+pub fn get_local_skills_dir() -> Result<str, str> needs { std.sys.Fs } {
+    let cwd = std.sys.Fs.resolve(".") catch { _ => return .Err("cannot determine working directory") }
+    .Ok(std.path.join(cwd, ".skills"))
+}
+
+priv fn find_repo_root(start: str) -> str needs { std.sys.Fs } {
+    let cur = start.clone()
+    loop {
+        let git_path = std.path.join(cur, ".git")
+        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(git_path))) is .Ok(st) {
+            if st.kind is .Dir { return cur }
+        }
+        let parent = std.path.parent(cur) catch { _ => return "" }
+        if parent.is_empty() || parent == cur { return "" }
+        cur = move parent
+    }
+}
+
+pub fn load_skills_manage_cfg(config_path_arg: str) -> Result<SkillsManageCfg, str>
+needs { config.Yaml, agents.profile.Native, std.sys.Env, std.sys.Fs } {
+    let out = SkillsManageCfg {}
+    let file = config.config_path(config_path_arg)
+    if file.is_empty() { return .Ok(move out) }
+    let .Some(raw) = config.read_file(file, false)? else { return .Ok(move out) }
+    let doc = agents.parse_config_yaml_doc(raw, file)?
+    if agents.yaml_map_get_fold(doc, "skills") is .Some(sk) {
+        if agents.yaml_map_get_fold(sk, "include_project_skills") is .Some(.Bool { v }) {
+            out.include_project_skills = v
+        }
+        if agents.yaml_map_get_fold(sk, "include_ecosystem_paths") is .Some(.Bool { v }) {
+            out.include_ecosystem_paths = v
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn push_project_roots_at(mut roots: Vec<SkillSearchRoot>, dir: str, include_ecosystem: bool) {
+    roots.push(SkillSearchRoot { path: std.path.join(dir, ".skills"), source: "local" })
+    if !include_ecosystem { return }
+    roots.push(SkillSearchRoot { path: std.path.join(dir, ".claude/skills"), source: "claude" })
+    roots.push(SkillSearchRoot { path: std.path.join(dir, ".agents/skills"), source: "codex" })
+    roots.push(SkillSearchRoot { path: std.path.join(dir, ".codex/skills"), source: "codex" })
+    roots.push(SkillSearchRoot { path: std.path.join(dir, ".gemini/skills"), source: "gemini" })
+    roots.push(SkillSearchRoot { path: std.path.join(dir, ".cursor/skills"), source: "cursor" })
+}
+
+pub fn build_manage_search_roots(include_project: bool, include_ecosystem: bool) -> Vec<SkillSearchRoot>
+needs { std.sys.Env, std.sys.Fs } {
+    let roots: Vec<SkillSearchRoot> = []
+    if include_project {
+        let cwd = std.sys.Fs.resolve(".") catch { _ => "." }
+        let repo_root = find_repo_root(cwd)
+        let stop = if repo_root.is_empty() { cwd.clone() } else { repo_root }
+        let cur = cwd.clone()
+        loop {
+            push_project_roots_at(mut roots, cur, include_ecosystem)
+            if cur == stop { break }
+            let parent = std.path.parent(cur) catch { _ => break }
+            if parent.is_empty() || parent == cur { break }
+            cur = move parent
+        }
+    }
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    let xdg = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? ""
+    let cfg_dir = if xdg.starts_with("/") { xdg.clone() } else if home.starts_with("/") { std.path.join(home, ".config") } else { "" }
+    if !cfg_dir.is_empty() {
+        roots.push(SkillSearchRoot { path: std.path.join(cfg_dir, "term-llm/skills"), source: "user" })
+    }
+    if home.starts_with("/") {
+        roots.push(SkillSearchRoot { path: std.path.join(home, ".skills"), source: "user" })
+        if include_ecosystem {
+            roots.push(SkillSearchRoot { path: std.path.join(home, ".claude/skills"), source: "claude" })
+            roots.push(SkillSearchRoot { path: std.path.join(home, ".agents/skills"), source: "codex" })
+            let codex_home = std.sys.Env.var_non_empty("CODEX_HOME") ?? std.path.join(home, ".codex")
+            roots.push(SkillSearchRoot { path: std.path.join(codex_home, "skills"), source: "codex" })
+            roots.push(SkillSearchRoot { path: std.path.join(home, ".gemini/skills"), source: "gemini" })
+            roots.push(SkillSearchRoot { path: std.path.join(home, ".cursor/skills"), source: "cursor" })
+        }
+    }
+    roots
+}
+
+// ── Lenient Go-matching SKILL.md parser & validator ──────────────────────────
+
+priv fn split_skill_frontmatter(content: str) -> Result<(str, str), str> {
+    let opened = false
+    let closed = false
+    let fm_lines: Vec<str> = []
+    let body_lines: Vec<str> = []
+    let raw_lines = content.split("\n")
+    for raw_line in raw_lines {
+        let line = if raw_line.ends_with("\r") { raw_line[..raw_line.len() - 1].clone() } else { raw_line.clone() }
+        let trimmed = line.trim()
+        if closed {
+            body_lines.push(move line)
+        } else if opened && trimmed == "---" {
+            closed = true
+        } else if opened {
+            fm_lines.push(move line)
+        } else if trimmed == "---" {
+            opened = true
+        } else if !trimmed.is_empty() {
+            return .Err("SKILL.md must start with YAML frontmatter (---)")
+        }
+    }
+    if fm_lines.is_empty() {
+        return .Err("empty frontmatter in SKILL.md")
+    }
+    .Ok((std.text.join(fm_lines, "\n"), std.text.join(body_lines, "\n")))
+}
+
+priv fn yaml_scalar_to_str(v: agents.YamlVal) -> str {
+    match v {
+        .Str { v: s } => s.clone(),
+        .Int { v: n } => "$n",
+        .Float { v: f } => "$f",
+        .Bool { v: b } => if b { "true" } else { "false" },
+        _ => "",
+    }
+}
+
+pub fn parse_skill_md_content(content: str, fallback_name: str, source: str, source_path: str) -> Result<ParsedSkill, str>
+needs { agents.profile.Native } {
+    let (fm, body) = split_skill_frontmatter(content)?
+    let doc = match agents.parse_yaml_doc(fm, "SKILL.md") {
+        .Ok(d) => d,
+        .Err(e) => return .Err("parse frontmatter: $e"),
+    }
+    let name = match agents.yaml_map_get(doc, "name") {
+        .Some(v) => yaml_scalar_to_str(v),
+        .None => "",
+    }
+    if name.is_empty() { name = fallback_name.clone() }
+    let description = match agents.yaml_map_get(doc, "description") {
+        .Some(v) => yaml_scalar_to_str(v),
+        .None => "",
+    }
+    let license = match agents.yaml_map_get(doc, "license") {
+        .Some(v) => yaml_scalar_to_str(v),
+        .None => "",
+    }
+    let compatibility = match agents.yaml_map_get(doc, "compatibility") {
+        .Some(v) => yaml_scalar_to_str(v),
+        .None => "",
+    }
+    let meta: Map<str, str> = Map.new()
+    if agents.yaml_map_get(doc, "metadata") is .Some(.Map { entries }) {
+        for e in entries {
+            meta.insert(e.key.clone(), yaml_scalar_to_str(e.val))
+        }
+    }
+    .Ok(ParsedSkill {
+        name: move name,
+        description: move description,
+        license: move license,
+        compatibility: move compatibility,
+        metadata: move meta,
+        body: body.trim().clone(),
+        source: source.clone(),
+        source_path: source_path.clone(),
+    })
+}
+
+priv fn skill_name_pattern_ok(name: str) -> bool {
+    if name.is_empty() { return false }
+    let b = std.bytes.of_str(name)
+    let first = b[0]
+    let last = b[b.len() - 1]
+    if !((first >= 97u8 && first <= 122u8) || (first >= 48u8 && first <= 57u8)) { return false }
+    if !((last >= 97u8 && last <= 122u8) || (last >= 48u8 && last <= 57u8)) { return false }
+    for c in b {
+        if !((c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 45u8) { return false }
+    }
+    true
+}
+
+pub fn validate_parsed_skill(sk: ParsedSkill) -> Result<(), str> {
+    if sk.name.is_empty() {
+        return .Err("skill name is required")
+    }
+    if sk.name.len() > 64 {
+        return .Err("skill name must be 1-64 characters, got ${sk.name.len()}")
+    }
+    if !skill_name_pattern_ok(sk.name) {
+        return .Err("skill name must be lowercase letters, numbers, hyphens only (no leading/trailing/consecutive hyphens): \"${sk.name}\"")
+    }
+    if sk.name.contains("--") {
+        return .Err("skill name cannot contain consecutive hyphens: \"${sk.name}\"")
+    }
+    if sk.description.is_empty() {
+        return .Err("skill description is required")
+    }
+    if sk.description.len() > 1024 {
+        return .Err("skill description must be 1-1024 characters, got ${sk.description.len()}")
+    }
+    if sk.compatibility.len() > 500 {
+        return .Err("skill compatibility must be <= 500 characters, got ${sk.compatibility.len()}")
+    }
+    .Ok(())
+}
+
+priv fn find_manifest_path(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let upper = std.path.join(dir, "SKILL.md")
+    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(upper))) is .Ok(st) {
+        if st.kind is .File { return .Some(move upper) }
+        return .None
+    }
+    let lower = std.path.join(dir, "skill.md")
+    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(lower))) is .Ok(st) {
+        if st.kind is .File { return .Some(move lower) }
+    }
+    .None
+}
+
+pub fn load_skill_from_dir(dir: str, source: str) -> Result<ParsedSkill, str> needs { agents.profile.Native, std.sys.Fs } {
+    let .Some(manifest_path) = find_manifest_path(dir) else {
+        return .Err("SKILL.md not found in $dir")
+    }
+    let raw_bytes = std.sys.Fs.read_regular_bounded_nofollow(manifest_path, 4 * 1024 * 1024) catch {
+        _ => return .Err("read SKILL.md failed"),
+    }
+    let content = raw_bytes.to_str() catch { _ => return .Err("read SKILL.md: invalid UTF-8") }
+    let base = std.path.file_name(dir) catch { _ => "" }
+    parse_skill_md_content(content, base, source, dir)
+}
+
+pub fn discover_valid_skills(roots: [SkillSearchRoot]) -> (Vec<ParsedSkill>, Map<str, u64>)
+needs { agents.profile.Native, std.sys.Fs } {
+    let seen: Set<str> = Set.new()
+    let shadows: Map<str, u64> = Map.new()
+    let out: Vec<ParsedSkill> = []
+    for root in roots {
+        let entries = match (try std.sys.Fs.list(root.path)) {
+            .Ok(e) => e,
+            .Err(_) => continue,
+        }
+        let dir_names: Vec<str> = []
+        for entry in entries {
+            if entry.name == "." || entry.name == ".." || entry.name.ends_with(".removed") { continue }
+            dir_names.push(entry.name.clone())
+        }
+        dir_names.sort()
+        for dname in dir_names {
+            let sdir = std.path.join(root.path, dname)
+            let st = match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(sdir))) {
+                .Ok(s) => s,
+                .Err(_) => continue,
+            }
+            if !(st.kind is .Dir) { continue }
+            let sk = match load_skill_from_dir(sdir, root.source) {
+                .Ok(s) => s,
+                .Err(_) => continue,
+            }
+            if validate_parsed_skill(sk).is_err() { continue }
+            if seen.contains_str(sk.name) {
+                let prev = shadows.lookup(sk.name) ?? 0u64
+                shadows.insert(sk.name.clone(), prev + 1u64)
+            } else {
+                let _ = seen.insert(sk.name.clone())
+                out.push(move sk)
+            }
+        }
+    }
+    // Sort by name ascending (matching Go Registry.List)
+    let names: Vec<str> = []
+    for sk in out { names.push(sk.name.clone()) }
+    names.sort()
+    let sorted: Vec<ParsedSkill> = []
+    for n in names {
+        for sk in out {
+            if sk.name == n {
+                sorted.push(sk.clone())
+                break
+            }
+        }
+    }
+    (move sorted, move shadows)
+}
+
+pub fn resolve_skill_by_name(name: str, config_path_arg: str, include_project: bool = true) -> Result<ParsedSkill, str>
+needs { config.Yaml, agents.profile.Native, std.sys.Env, std.sys.Fs } {
+    let mcfg = load_skills_manage_cfg(config_path_arg)?
+    let roots = build_manage_search_roots(include_project || mcfg.include_project_skills, mcfg.include_ecosystem_paths)
+    // Fast direct directory check first, then full scan (matching Go Registry.Get).
+    for root in roots {
+        let sdir = std.path.join(root.path, name)
+        if find_manifest_path(sdir).is_some() {
+            if load_skill_from_dir(sdir, root.source) is .Ok(sk) {
+                if validate_parsed_skill(sk).is_ok() && sk.name == name {
+                    return .Ok(move sk)
+                }
+            }
+        }
+    }
+    let (all, _) = discover_valid_skills(roots.view_of())
+    for sk in all {
+        if sk.name == name { return .Ok(sk.clone()) }
+    }
+    .Err("skill not found: $name")
+}
+
+// ── CLI subcommands: new, copy, path, validate, edit, filtered list ──────────
+
+priv fn invalid_cli_skill_name(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." { return true }
+    for c in name.chars() {
+        match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => return true,
+            _ => {},
+        }
+    }
+    false
+}
+
+priv fn title_skill_heading(name: str) -> str {
+    let out = ""
+    let cap_next = true
+    let b = std.bytes.of_str(name)
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == 45u8 {
+            out.push(" ")
+            cap_next = true
+        } else if cap_next && c >= 97u8 && c <= 122u8 {
+            let up = std.bytes.Bytes.new()
+            up.push_byte(c - 32u8)
+            let s_up = up.to_str() catch { _ => name[i..i + 1].clone() }
+            out.push(s_up)
+            cap_next = false
+        } else {
+            out.push(name[i..i + 1])
+            cap_next = (c == 32u8)
+        }
+    }
+    out
+}
+
+priv fn template_skill_md(name: str) -> str {
+    let title = title_skill_heading(name)
+    "---\nname: $name\ndescription: \"Description of what this skill does and when to use it\"\n# license: MIT\n# compatibility: \"Requires Go 1.20+\"\n# allowed-tools: read grep glob\n---\n\n# $title\n\nInstructions for the AI assistant when this skill is activated.\n\n## When to Use\n\nDescribe the scenarios where this skill should be activated.\n\n## Guidelines\n\n- Add specific instructions\n- Include domain-specific knowledge\n- Define expected behavior\n"
+}
+
+pub fn remove_dir_nofollow(dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    let st = match (try std.sys.Fs.lstat(dir)) {
+        .Ok(s) => s,
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Ok(()),
+        .Err(_) => return .Err("lstat $dir failed"),
+    }
+    if st.kind is .Symlink {
+        return .Err("refusing to follow symlink directory: $dir")
+    }
+    if !(st.kind is .Dir) {
+        return .Err("not a directory: $dir")
+    }
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .Ok(()),
+        _ => return .Err("list directory $dir failed"),
+    }
+    for entry in entries {
+        if entry.name == "." || entry.name == ".." { continue }
+        let child = std.path.join(dir, entry.name)
+        let cst = match (try std.sys.Fs.lstat(child)) {
+            .Ok(s) => s,
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => continue,
+            .Err(_) => return .Err("lstat $child failed"),
+        }
+        if cst.kind is .Dir {
+            remove_dir_nofollow(child)?
+        } else {
+            std.sys.Fs.remove(child) catch {
+                std.sys.IoError { kind: .NotFound, .. } => {},
+                _ => return .Err("remove $child failed"),
+            }
+        }
+    }
+    std.sys.Fs.remove(dir) catch {
+        std.sys.IoError { kind: .NotFound, .. } => {},
+        _ => return .Err("remove directory $dir failed"),
+    }
+    .Ok(())
+}
+
+pub fn make_temp_dir(parent: str, prefix: str) -> Result<str, str> needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(parent) catch { _ => return .Err("create directory $parent failed") }
+    let (pid, nonce) = std.sys.Fs.temp_seed(prefix)
+    for attempt in 0..32u64 {
+        let cand = std.path.join(parent, ".$prefix.$pid.${nonce + attempt}.tmp")
+        if (try std.sys.Fs.lstat(cand)).is_ok() { continue }
+        match try std.sys.Fs.create_dir(cand) {
+            .Ok(()) => return .Ok(move cand),
+            .Err(std.sys.IoError { kind: .Exists, .. }) => continue,
+            .Err(_) => return .Err("create staging directory failed"),
+        }
+    }
+    .Err("create staging directory exhausted attempts")
+}
+
+priv fn path_is_within(child_resolved: str, root_resolved: str) -> bool {
+    if child_resolved == root_resolved { return true }
+    if root_resolved == "/" { return child_resolved.starts_with("/") }
+    child_resolved.starts_with("$root_resolved/")
+}
+
+priv fn check_no_escape_symlink(path: str, root_resolved: str) -> Result<(), str> needs { std.sys.Fs } {
+    let st = match (try std.sys.Fs.lstat(path)) {
+        .Ok(s) => s,
+        .Err(_) => return .Ok(()),
+    }
+    if !(st.kind is .Symlink) { return .Ok(()) }
+    let resolved = std.sys.Fs.resolve(path) catch {
+        _ => return .Err("refusing to follow dangling or escaping symlink: $path"),
+    }
+    if !path_is_within(resolved, root_resolved) {
+        return .Err("refusing to follow symlink outside skill directory: $path")
+    }
+    .Ok(())
+}
+
+priv fn update_skill_frontmatter_name(content: str, new_name: str) -> Result<str, str>
+needs { agents.profile.Native } {
+    let .Some(first_sep) = (try content.find("---")).ok() else {
+        return .Err("SKILL.md missing frontmatter")
+    }
+    let after_first = content[first_sep + 3..].clone()
+    let .Some(second_sep) = (try after_first.find("---")).ok() else {
+        return .Err("SKILL.md missing closing frontmatter delimiter")
+    }
+    let fm = after_first[..second_sep].clone()
+    let body = after_first[second_sep + 3..].clone()
+    let lines: Vec<str> = []
+    let replaced = false
+    for line in fm.split("\n") {
+        if !replaced && line.trim_start().starts_with("name:") && !line.starts_with(" ") && !line.starts_with("\t") {
+            lines.push("name: $new_name")
+            replaced = true
+        } else {
+            lines.push(line.clone())
+        }
+    }
+    let updated = "---${std.text.join(lines, "\n")}---$body"
+    let parsed = parse_skill_md_content(updated, new_name, "local", "")?
+    if parsed.name != new_name {
+        return .Err("verified SKILL.md name mismatch after edit")
+    }
+    .Ok(move updated)
+}
+
+pub fn new_main(args: Vec<str>, local: bool) -> u8
+needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    if args.len() != 1 { return cmd.cli_error("accepts 1 arg(s), received ${args.len()}") }
+    let name = args[0].clone()
+    if invalid_cli_skill_name(name) {
+        return cmd.cli_error("invalid skill name: $name")
+    }
+    let base_dir = match (if local { get_local_skills_dir() } else { get_user_skills_dir() }) {
+        .Ok(d) => d,
+        .Err(e) => return cmd.cli_error("get skills dir: $e"),
+    }
+    let skill_dir = std.path.join(base_dir, name)
+    if (try std.sys.Fs.lstat(skill_dir)).is_ok() {
+        return cmd.cli_error("skill already exists: $skill_dir")
+    }
+    std.sys.Fs.make_dir_all(skill_dir) catch { _ => return cmd.cli_error("create skill: create directory failed") }
+    if agents.write_file_mode_atomic(std.path.join(skill_dir, "SKILL.md"), template_skill_md(name), 0o644u32) is .Err(e) {
+        return cmd.cli_error("create skill: write SKILL.md: $e")
+    }
+    cmd.print_cli("Created skill: $skill_dir\n\nFiles created:\n  SKILL.md - Skill configuration and instructions\n\nEdit with: term-llm skills edit $name\n")
+}
+
+priv fn replace_first(text: str, needle: str, repl: str) -> str {
+    if needle.is_empty() { return text.clone() }
+    let .Some(idx) = (try text.find(needle)).ok() else { return text.clone() }
+    "${text[..idx]}$repl${text[idx + needle.len()..]}"
+}
+
+priv fn open_temp_skill_file(dir: str, base: str, mode: u32) -> Result<(str, std.os.Fd), str> needs { std.sys.Fs } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("skill")
+    for attempt in 0..32u64 {
+        let cand = std.path.join(dir, ".$base.$pid.${nonce + attempt}.tmp")
+        match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(cand), .CreateNew, mode) {
+            .Ok(fd) => return .Ok((move cand, move fd)),
+            .Err(std.sys.IoError { kind: .Exists, .. }) => continue,
+            .Err(_) => return .Err("create temp file failed"),
+        }
+    }
+    .Err("create temp file exhausted attempts")
+}
+
+pub fn write_bytes_with_mode(target_path: str, data: [u8], mode: u32) -> Result<(), str>
+needs { std.sys.Fs, std.os.Libc } {
+    let dir = std.path.parent(target_path) catch { _ => "." }
+    if !dir.is_empty() && dir != "." {
+        std.sys.Fs.make_dir_all(dir) catch { _ => return .Err("create directory $dir failed") }
+    }
+    let base = std.path.file_name(target_path) catch { _ => "tmp" }
+    let (tmp_path, fd) = open_temp_skill_file(dir, base, mode)?
+    let raw_fd = fd.borrow().raw_fd()
+    if (try std.sys.Fs.write_all(fd, data)).is_err() {
+        let _ = try std.sys.Fs.close(move fd)
+        let _ = try std.sys.Fs.remove(tmp_path)
+        return .Err("write temp file failed")
+    }
+    let _ = try std.sys.Fs.sync(fd, .Stable)
+    let _ = try std.os.fchmod(raw_fd, mode)
+    let _ = try std.sys.Fs.close(move fd)
+    std.sys.Fs.rename_os(std.path.OsPath.from_str(tmp_path), std.path.OsPath.from_str(target_path)) catch {
+        _ => {
+            let _ = try std.sys.Fs.remove(tmp_path)
+            return .Err("rename temp file to $target_path failed")
+        },
+    }
+    .Ok(())
+}
+
+pub fn copy_main(args: Vec<str>, local: bool, config_path_arg: str) -> u8
+needs { config.Yaml, agents.profile.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    if args.len() != 2 { return cmd.cli_error("accepts 2 arg(s), received ${args.len()}") }
+    let src_name = args[0].clone()
+    let dest_name = args[1].clone()
+    if invalid_cli_skill_name(dest_name) {
+        return cmd.cli_error("invalid skill name: $dest_name")
+    }
+    let src = match resolve_skill_by_name(src_name, config_path_arg, true) {
+        .Ok(s) => s,
+        .Err(e) => return cmd.cli_error(e),
+    }
+    let dest_base = match (if local { get_local_skills_dir() } else { get_user_skills_dir() }) {
+        .Ok(d) => d,
+        .Err(e) => return cmd.cli_error("get skills dir: $e"),
+    }
+    let dest_dir = std.path.join(dest_base, dest_name)
+    if (try std.sys.Fs.lstat(dest_dir)).is_ok() {
+        return cmd.cli_error("skill already exists: $dest_dir")
+    }
+    let src_root = std.sys.Fs.resolve(src.source_path) catch {
+        _ => return cmd.cli_error("copy skill: resolve source directory failed"),
+    }
+    let stage_dir = match make_temp_dir(dest_base, "copy-$dest_name") {
+        .Ok(d) => d,
+        .Err(e) => return cmd.cli_error("copy skill: $e"),
+    }
+
+    if find_manifest_path(src.source_path) is .Some(src_md) {
+        if (try std.sys.Fs.read_regular_bounded_nofollow(src_md, 4 * 1024 * 1024)) is .Ok(raw_b) {
+            if (try raw_b.to_str()).ok() is .Some(content) {
+                let updated = match update_skill_frontmatter_name(content, dest_name) {
+                    .Ok(u) => u,
+                    .Err(e) => {
+                        let _ = remove_dir_nofollow(stage_dir)
+                        return cmd.cli_error("copy skill: $e")
+                    },
+                }
+                if agents.write_file_mode_atomic(std.path.join(stage_dir, "SKILL.md"), updated, 0o644u32) is .Err(e) {
+                    let _ = remove_dir_nofollow(stage_dir)
+                    return cmd.cli_error("copy skill: write SKILL.md: $e")
+                }
+            }
+        }
+    }
+    for subdir in ["references", "scripts", "assets"] {
+        let src_sub = std.path.join(src.source_path, subdir)
+        if check_no_escape_symlink(src_sub, src_root) is .Err(e) {
+            let _ = remove_dir_nofollow(stage_dir)
+            return cmd.cli_error("copy skill: $e")
+        }
+        let entries = match (try std.sys.Fs.list(src_sub)) {
+            .Ok(e) => e,
+            .Err(_) => continue,
+        }
+        let dest_sub = std.path.join(stage_dir, subdir)
+        std.sys.Fs.make_dir_all(dest_sub) catch {
+            _ => {
+                let _ = remove_dir_nofollow(stage_dir)
+                return cmd.cli_error("copy skill: create $subdir failed")
+            },
+        }
+        for entry in entries {
+            if entry.name == "." || entry.name == ".." { continue }
+            let src_file = std.path.join(src_sub, entry.name)
+            if check_no_escape_symlink(src_file, src_root) is .Err(e) {
+                let _ = remove_dir_nofollow(stage_dir)
+                return cmd.cli_error("copy skill: $e")
+            }
+            let lst = match (try std.sys.Fs.lstat(src_file)) {
+                .Ok(s) => s,
+                .Err(_) => continue,
+            }
+            if !(lst.kind is .File) { continue }
+            if (try std.sys.Fs.read_regular_bounded_nofollow(src_file, 16 * 1024 * 1024)) is .Ok(data) {
+                if write_bytes_with_mode(std.path.join(dest_sub, entry.name), data.view_of(), 0o644u32) is .Err(e) {
+                    let _ = remove_dir_nofollow(stage_dir)
+                    return cmd.cli_error("copy skill: copy ${entry.name}: $e")
+                }
+            }
+        }
+    }
+    std.sys.Fs.rename_os(std.path.OsPath.from_str(stage_dir), std.path.OsPath.from_str(dest_dir)) catch {
+        _ => {
+            let _ = remove_dir_nofollow(stage_dir)
+            return cmd.cli_error("copy skill: finalize $dest_dir failed")
+        },
+    }
+    cmd.print_cli("Copied '$src_name' to '$dest_dir'\n\nEdit with: term-llm skills edit $dest_name\n")
+}
+
+pub fn path_main(args: Vec<str>, config_path_arg: str) -> u8
+needs { config.Yaml, agents.profile.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if args.len() > 1 { return cmd.cli_error("accepts at most 1 arg(s), received ${args.len()}") }
+    if args.len() == 1 {
+        let sk = match resolve_skill_by_name(args[0], config_path_arg, true) {
+            .Ok(s) => s,
+            .Err(e) => return cmd.cli_error(e),
+        }
+        return cmd.print_cli("${sk.source_path}\n")
+    }
+    let local_dir = get_local_skills_dir().ok() ?? ".skills"
+    let user_dir = get_user_skills_dir().ok() ?? ""
+    let local_exists = std.sys.Fs.exists(local_dir) catch { _ => false }
+    let user_exists = !user_dir.is_empty() && (std.sys.Fs.exists(user_dir) catch { _ => false })
+    let out = "Skill directories (searched in order):\n\n"
+    out.push("  Project-local (if include_project_skills=true):\n")
+    if local_exists {
+        out.push("    .skills/: $local_dir\n")
+    } else {
+        out.push("    .skills/: $local_dir (not created)\n")
+    }
+    out.push("    .agents/skills/, .claude/skills/, .codex/skills/, .gemini/skills/, .cursor/skills/\n\n")
+    out.push("  User-global:\n")
+    if user_exists {
+        out.push("    term-llm: $user_dir\n")
+    } else {
+        out.push("    term-llm: $user_dir (not created)\n")
+    }
+    out.push("    ~/.skills/, ~/.agents/skills/, ~/.claude/skills/, ~/.codex/skills/, ~/.gemini/skills/, ~/.cursor/skills/\n")
+    cmd.print_cli(out)
+}
+
+pub fn validate_main(args: Vec<str>, all_flag: bool, config_path_arg: str) -> u8
+needs { config.Yaml, agents.profile.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if args.len() > 1 { return cmd.cli_error("accepts at most 1 arg(s), received ${args.len()}") }
+    if args.len() == 1 {
+        let dir = args[0].clone()
+        if find_manifest_path(dir).is_none() {
+            return cmd.cli_error("no SKILL.md found in $dir")
+        }
+        let sk = match load_skill_from_dir(dir, "local") {
+            .Ok(s) => s,
+            .Err(e) => return cmd.print_cli("INVALID: $e\n"),
+        }
+        if validate_parsed_skill(sk) is .Err(e) {
+            return cmd.print_cli("INVALID: $e\n")
+        }
+        return cmd.print_cli("VALID: ${sk.name}\n")
+    }
+    if !all_flag {
+        return cmd.cli_error("provide a path or use --all to validate all skills")
+    }
+    let mcfg = match load_skills_manage_cfg(config_path_arg) {
+        .Ok(c) => c,
+        .Err(e) => return cmd.cli_error("create registry: $e"),
+    }
+    let roots = build_manage_search_roots(true, mcfg.include_ecosystem_paths)
+    let seen_paths: Set<str> = Set.new()
+    let seen_names: Set<str> = Set.new()
+    let valid_count: u64 = 0
+    let invalid_count: u64 = 0
+    let out = ""
+    for root in roots {
+        let entries = match (try std.sys.Fs.list(root.path)) {
+            .Ok(e) => e,
+            .Err(_) => continue,
+        }
+        let dir_names: Vec<str> = []
+        for entry in entries {
+            if entry.name == "." || entry.name == ".." || entry.name.ends_with(".removed") { continue }
+            dir_names.push(entry.name.clone())
+        }
+        dir_names.sort()
+        for dname in dir_names {
+            let sdir = std.path.join(root.path, dname)
+            if seen_paths.contains_str(sdir) { continue }
+            let st = match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(sdir))) {
+                .Ok(s) => s,
+                .Err(_) => continue,
+            }
+            if !(st.kind is .Dir) { continue }
+            if find_manifest_path(sdir).is_none() { continue }
+            let _ = seen_paths.insert(sdir.clone())
+            match load_skill_from_dir(sdir, root.source) {
+                .Err(e) => {
+                    out.push("INVALID: $sdir - $e\n")
+                    invalid_count += 1
+                },
+                .Ok(sk) => match validate_parsed_skill(sk) {
+                    .Err(e) => {
+                        out.push("INVALID: $sdir - $e\n")
+                        invalid_count += 1
+                    },
+                    .Ok(()) => {
+                        if seen_names.contains_str(sk.name) { continue }
+                        let _ = seen_names.insert(sk.name.clone())
+                        out.push("VALID: ${sk.name} (${root.source})\n")
+                        valid_count += 1
+                    },
+                },
+            }
+        }
+    }
+    if valid_count == 0 && invalid_count == 0 {
+        return cmd.print_cli("No skills found to validate.\n")
+    }
+    out.push("\nValidated ${valid_count + invalid_count} skills: $valid_count valid, $invalid_count invalid\n")
+    cmd.print_cli(out)
+}
+
+priv fn bytes_of_str(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b
+}
+
+pub fn edit_main(args: Vec<str>, config_path_arg: str) -> u8
+needs { config.Yaml, agents.profile.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    if args.len() != 1 { return cmd.cli_error("accepts 1 arg(s), received ${args.len()}") }
+    let name = args[0].clone()
+    let sk = match resolve_skill_by_name(name, config_path_arg, true) {
+        .Ok(s) => s,
+        .Err(e) => return cmd.cli_error(e),
+    }
+    if sk.source == "builtin" {
+        return cmd.cli_error("cannot edit built-in skill '$name'. Copy it first: term-llm skills copy $name my-$name")
+    }
+    let editor = std.sys.Env.var_non_empty("EDITOR") ?? "vi"
+    let skill_md = std.path.join(sk.source_path, "SKILL.md")
+    let raw_cmd = std.sys.RawCommand {
+        argv: [bytes_of_str(editor), bytes_of_str(skill_md)],
+        cwd: "",
+        env: .None,
+        raw_win_args: .None,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Inherit,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    match (try std.sys.run_raw_inherit(raw_cmd, opts)) {
+        .Ok(.Code { code }) => code,
+        .Ok(.Signal { number }) => (128u8 + number),
+        .Ok(.Unknown) => 1u8,
+        .Err(_) => cmd.cli_error("failed to run editor '$editor'"),
+    }
+}
+
+priv fn source_header_line(source: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    match source {
+        "local" => "  [local] ${get_local_skills_dir().ok() ?? ".skills"}/\n",
+        "user" => "  [user] ${get_user_skills_dir().ok() ?? ""}/\n",
+        "claude" => "  [claude] ~/.claude/skills/\n",
+        "codex" => "  [codex] ~/.codex/skills/\n",
+        "gemini" => "  [gemini] ~/.gemini/skills/\n",
+        "cursor" => "  [cursor] ~/.cursor/skills/\n",
+        _ => "  [$source]\n",
+    }
+}
+
+priv fn truncate_desc_60(s: str) -> str {
+    if s.len() <= 60 { return s.clone() }
+    let cut: u64 = 57
+    while cut > 0 && (s.byte(cut) & 0xC0u8) == 0x80u8 { cut -= 1 }
+    "${s[..cut]}..."
+}
+
+/// Implements `skills --local` and `skills --source <src>`.
+pub fn list_filtered_main(local: bool, source_raw: str, config_path_arg: str) -> u8
+needs { config.Yaml, agents.profile.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let target = if local {
+        "local"
+    } else {
+        let low = std.text.lower(source_raw.trim())
+        match low {
+            "local" | "user" | "claude" | "codex" | "gemini" | "cursor" => low,
+            _ => return cmd.cli_error("unknown source: $source_raw (valid: local, user, claude, codex, gemini, cursor)"),
+        }
+    }
+    let mcfg = match load_skills_manage_cfg(config_path_arg) {
+        .Ok(c) => c,
+        .Err(e) => return cmd.cli_error("create registry: $e"),
+    }
+    let is_ecosystem = target == "claude" || target == "codex" || target == "gemini" || target == "cursor"
+    if is_ecosystem && !mcfg.include_ecosystem_paths {
+        return cmd.cli_error("ecosystem skill source '$target' requires skills.include_ecosystem_paths: true")
+    }
+    let roots = build_manage_search_roots(true, mcfg.include_ecosystem_paths)
+    let (all, shadows) = discover_valid_skills(roots.view_of())
+    let filtered: Vec<ParsedSkill> = []
+    for sk in all {
+        if sk.source == target { filtered.push(sk.clone()) }
+    }
+    if filtered.is_empty() {
+        return cmd.print_cli("No skills found matching filter.\n")
+    }
+    let out = "Available skills (${filtered.len()}):\n\n"
+    let last_src = ""
+    for sk in filtered {
+        if sk.source != last_src {
+            if !last_src.is_empty() { out.push("\n") }
+            out.push(source_header_line(sk.source))
+            last_src = sk.source.clone()
+        }
+        out.push("    ${sk.name}")
+        if !sk.description.is_empty() {
+            out.push(" - ${truncate_desc_60(sk.description)}")
+        }
+        let sc = shadows.lookup(sk.name) ?? 0u64
+        if sc > 0 { out.push(" (shadows $sc)") }
+        out.push("\n")
+    }
+    out.push("\nSkills are automatically activated when relevant to your task.\n")
+    cmd.print_cli(out)
+}
+
+test "title_skill_heading and validate_parsed_skill match Go" {
+    assert title_skill_heading("my-skill") == "My Skill"
+    assert title_skill_heading("code-review-2") == "Code Review 2"
+    provide { agents.profile.Native } {
+        let .Ok(sk) = parse_skill_md_content(template_skill_md("my-skill"), "my-skill", "user", "/tmp/my-skill") else {
+            assert false; return
+        }
+        assert sk.name == "my-skill"
+        assert validate_parsed_skill(sk).is_ok()
+    }
+    let bad = ParsedSkill { name: "Bad--Name", description: "ok", license: "", compatibility: "", metadata: Map.new(), body: "", source: "user", source_path: "" }
+    assert validate_parsed_skill(bad).is_err()
+}
