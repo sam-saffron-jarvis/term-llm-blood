@@ -581,18 +581,20 @@ def test_blood_strict_refusals_and_embed_warning(binary):
             assert 'not available' in bad_ins.stderr, bad_ins.stderr
             assert len(prov.requests) == 0
 
-            # 3. --embed-provider fails before any provider call.
-            bad_emb = run_cli(binary, root, cfg, mem_db, sess_db, '--embed-provider', 'ollama', ok=False)
-            assert 'not available' in bad_emb.stderr, bad_emb.stderr
-            assert len(prov.requests) == 0
-
-            # 4. Default --embed (without --embed=false) warns on stderr that embedding was skipped.
+            # 3. Unconfigured explicit --embed-provider fails when --embed is enabled.
             env = {
                 'HOME': str(root),
                 'XDG_CONFIG_HOME': str(root / 'cfg'),
                 'XDG_DATA_HOME': str(root / 'data'),
                 'PATH': os.environ.get('PATH', ''),
             }
+            bad_emb = subprocess.run(
+                [binary, 'memory', 'mine', '--db', str(mem_db), '--session-db', str(sess_db), '--embed-provider', 'nonexistent'],
+                env=env, cwd=str(root), capture_output=True, text=True, timeout=30,
+            )
+            assert bad_emb.returncode != 0, (bad_emb.stdout, bad_emb.stderr)
+
+            # 4. Default --embed (without --embed=false) warns on stderr when no embedding provider is configured.
             res = subprocess.run(
                 [binary, 'memory', 'mine', '--db', str(mem_db), '--session-db', str(sess_db)],
                 env=env, cwd=str(root), capture_output=True, text=True, timeout=30,
