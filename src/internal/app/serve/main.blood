@@ -7,6 +7,7 @@ pub struct Options {
     base: str = "/ui",
     title: str = "",
     sidebar_sessions: str = "all",
+    files_dir: str = "",
     provider: str = "",
     token: str = "",
     auth: str = "bearer",
@@ -17,7 +18,7 @@ pub struct Options {
 @derive(std.Json)
 priv struct Config { file: str, web: bool, jobs: bool, api: bool, base: str, token: str, title: str, yes: str, no: str, approvals: bool = false, uploads: bool = false, upload_owner: str = "", }
 @derive(std.Json)
-pub struct Request { method: str, path: str, query: str, sid: str, request_key: str, body: str, handle: u64 = 0, selected_owner: str = "", content_type: str = "", }
+pub struct Request { method: str, path: str, query: str, sid: str, request_key: str, body: str, handle: u64 = 0, selected_owner: str = "", content_type: str = "", range: str = "", cookie: str = "", api_key: str = "", auth_ok: bool = false, head: bool = false, }
 
 @derive(std.Json)
 priv struct QueuedJobServiceStart { file: str, parent: str, workspace: str, endpoint: str }
@@ -27,7 +28,7 @@ pub fn send(status: u64, body: str) needs { image.Native } {
 }
 
 pub fn send_allow(allow: str, body: str) needs { image.Native } {
-    let _ = image.Native.web_reply(1405, std.bytes.of_str("$allow\n$body"))
+    send_raw(405, [("Allow", allow.clone())], std.bytes.of_str(body))
 }
 
 // `providers.NAME.display_name`: the web UI shows it instead of the key.
@@ -35,7 +36,15 @@ pub fn display_name(cfg: cmd.CliConfig, name: str) -> str {
     try { std.json.Cursor.new(cfg.provider_json).field(name)?.str_or("display_name","")? } catch { _ => "" }
 }
 
-priv fn dispatch(req: Request, name: str, model: str, cfg: cmd.CliConfig, path: str, profile: Option<app.serve.webagents.Profile>, jobs: bool, mut runs: app.serve.sessions.Runs) needs { agents.profile.Native, mcp.Native, config.Yaml, image.Native, render.markdown.Parser, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc } {
+priv fn dispatch(req: Request, name: str, model: str, cfg: cmd.CliConfig, path: str, profile: Option<app.serve.webagents.Profile>, jobs: bool, files_dir: str, token: str, mut runs: app.serve.sessions.Runs) needs { agents.profile.Native, mcp.Native, config.Yaml, image.Native, render.markdown.Parser, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Fs, std.os.Libc } {
+    if req.path.starts_with("/files/") {
+        handle_files(req, files_dir, token)
+        return
+    }
+    if req.path.starts_with("/images/") || req.path.starts_with("/media/") {
+        send(404, app.serve.sessions.openai_error("not_found_error", "Not found"))
+        return
+    }
     if req.path.starts_with("/v2/") {
         if req.method == "PUT" { send(405,"{\"error\":{\"message\":\"Method not allowed\"}}"); return }
         if jobs && profile.is_none() { app.serve.jobs.dispatch(req) }
@@ -190,9 +199,10 @@ pub fn web_main(args: [str], path: str) -> u8 needs { mcp.Native, config.Yaml, i
         .Ok(v) => move v,
         .Err(e) => return cmd.cli_error(e),
     }
+    let files_dir = if !opts.files_dir.is_empty() { opts.files_dir.clone() } else { config_serve_files_dir(snapshot) }
     let title = if !opts.web { "" } else if opts.title.is_empty() { "Chat" } else { web_html(opts.title) }
     let settings = Config {
-        file: file.clone(), web: opts.web, jobs: opts.jobs, api, base: opts.base.clone(), title, token, approvals: profile.is_some(),
+        file: file.clone(), web: opts.web, jobs: opts.jobs, api, base: opts.base.clone(), title, token: token.clone(), approvals: profile.is_some(),
         uploads: profile.is_some(), upload_owner: if profile is .Some(p) { p.key.clone() } else { "" },
         yes: if opts.web { agent_bootstrap(opts.base,opts.title,true,opts.agent,profile.is_some(),sidebar_sessions.view_of()) } else { "" },
         no: if opts.web { agent_bootstrap(opts.base,opts.title,false,opts.agent,profile.is_some(),sidebar_sessions.view_of()) } else { "" },
@@ -241,7 +251,7 @@ pub fn web_main(args: [str], path: str) -> u8 needs { mcp.Native, config.Yaml, i
             }
         }
         if opts.web || (opts.jobs && req.path.starts_with("/v2/")) {
-            dispatch(req,name,model,cfg,path,profile,opts.jobs,mut runs)
+            dispatch(req,name,model,cfg,path,profile,opts.jobs,files_dir,token,mut runs)
         } else {
             send(404,"{\"error\":{\"message\":\"Not found\"}}")
         }
