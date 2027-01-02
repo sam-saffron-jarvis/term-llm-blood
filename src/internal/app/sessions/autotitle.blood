@@ -1,0 +1,457 @@
+namespace app.sessions
+
+// `sessions autotitle` and Go-faithful `sessiontitle` generator.
+// Mirrors Go internal/app/sessions/autotitle.go and internal/sessiontitle/generator.go.
+
+pub struct TitleCandidate {
+    pub short_title: str = "",
+    pub long_title: str = "",
+    pub confidence: f64 = 0.0,
+}
+
+priv struct AutotitleSkipStats {
+    recent: i64 = 0,
+    custom_name: i64 = 0,
+    already_titled: i64 = 0,
+    trivial: i64 = 0,
+    rejected: i64 = 0,
+    generation_errs: i64 = 0,
+}
+
+priv fn skip_total(s: AutotitleSkipStats) -> i64 {
+    s.recent + s.custom_name + s.already_titled + s.trivial + s.rejected + s.generation_errs
+}
+
+priv fn format_go_duration_short(ns: i64) -> str {
+    if ns <= 0 { return "0s" }
+    let secs = ns / 1000000000
+    let rem_ms = (ns % 1000000000) / 1000000
+    if secs == 0 { return "${rem_ms}ms" }
+    let hrs = secs / 3600
+    let mins = (secs % 3600) / 60
+    let s = secs % 60
+    if hrs > 0 { return "${hrs}h${mins}m${s}s" }
+    if mins > 0 { return "${mins}m${s}s" }
+    "${s}s"
+}
+
+priv fn print_skip_summary(s: AutotitleSkipStats, min_age_ns: i64) needs { std.sys.Stdio } {
+    if skip_total(s) == 0 { return }
+    print_out("Skipped summary:\n")
+    if s.recent > 0 { print_out("  recent (< ${format_go_duration_short(min_age_ns)}): ${s.recent}\n") }
+    if s.custom_name > 0 { print_out("  custom name present: ${s.custom_name}\n") }
+    if s.already_titled > 0 { print_out("  already titled: ${s.already_titled}\n") }
+    if s.trivial > 0 { print_out("  trivial (skipped until updated): ${s.trivial}\n") }
+    if s.rejected > 0 { print_out("  generated titles rejected: ${s.rejected}\n") }
+    if s.generation_errs > 0 { print_out("  generation errors: ${s.generation_errs}\n") }
+}
+
+priv fn print_err(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_err_bytes(s)
+}
+
+priv fn split_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes = std.bytes.of_str(s)
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (bytes[i] == 32u8 || bytes[i] == 9u8 || bytes[i] == 10u8 || bytes[i] == 13u8) { i += 1 }
+        let start = i
+        while i < n && bytes[i] != 32u8 && bytes[i] != 9u8 && bytes[i] != 10u8 && bytes[i] != 13u8 { i += 1 }
+        if i > start { out.push(s[start..i].clone()) }
+    }
+    out
+}
+
+pub fn word_count(s: str) -> i64 {
+    split_words(s).len().to_i64()
+}
+
+priv fn truncate_words(s: str, max_words: i64) -> str {
+    if max_words <= 0 { return "" }
+    let words = split_words(s)
+    if words.len().to_i64() <= max_words { return std.text.join(words, " ") }
+    let kept: Vec<str> = []
+    for i in 0..max_words.to_u64() { kept.push(words[i].clone()) }
+    std.text.join(kept, " ")
+}
+
+/// Strip `<<<<< FILE:[^>]+>>>>>` wrappers and collapse whitespace.
+priv fn clean_message_text(raw: str) -> str {
+    let s = raw.trim()
+    if s.is_empty() { return "" }
+    let out = ""
+    let rest = s.clone()
+    while true {
+        let start = rest.find("<<<<< FILE:") catch {
+            std.NotFound { .. } => {
+                out.push(rest)
+                break
+            },
+        }
+        out.push(rest[..start])
+        let after = rest[start + 11..].clone()
+        let end_rel = after.find(">>>>>") catch {
+            std.NotFound { .. } => {
+                out.push(rest[start..])
+                break
+            },
+        }
+        rest = after[end_rel + 5..].clone()
+    }
+    std.text.join(split_words(out), " ").trim()
+}
+
+pub fn build_conversation_slice(messages: [TitleMessage]) -> str {
+    if messages.is_empty() { return "" }
+    let lines: Vec<str> = []
+    let user_words: i64 = 0
+    let assistant_words: i64 = 0
+    let seen: Map<str, bool> = Map.new()
+
+    // Helper closure-style logic via inline function isn't needed; process opening + tail explicitly.
+    let opening_user: i64 = 0
+    let opening_assistant: i64 = 0
+    for m in messages {
+        if m.role == "user" && opening_user < 3 {
+            if append_slice_msg(m, mut lines, mut user_words, mut assistant_words, mut seen) {
+                opening_user += 1
+            }
+            continue
+        }
+        if m.role == "assistant" && opening_assistant < 1 && opening_user > 0 {
+            if append_slice_msg(m, mut lines, mut user_words, mut assistant_words, mut seen) {
+                opening_assistant += 1
+            }
+        }
+        if opening_user >= 3 && opening_assistant >= 1 { break }
+    }
+
+    let tail: Vec<TitleMessage> = []
+    let recent_user: i64 = 0
+    let recent_assistant: i64 = 0
+    let idx = messages.len()
+    while idx > 0 {
+        idx -= 1
+        let m = messages[idx]
+        if m.role == "user" {
+            if recent_user >= 3 { continue }
+            recent_user += 1
+            tail.push(m.clone())
+        } else if m.role == "assistant" {
+            if recent_assistant >= 2 { continue }
+            recent_assistant += 1
+            tail.push(m.clone())
+        }
+        if recent_user >= 3 && recent_assistant >= 2 { break }
+    }
+    let j = tail.len()
+    while j > 0 {
+        j -= 1
+        let _ = append_slice_msg(tail[j], mut lines, mut user_words, mut assistant_words, mut seen)
+    }
+
+    std.text.join(lines, "\n")
+}
+
+priv fn append_slice_msg(
+    m: TitleMessage,
+    mut lines: Vec<str>,
+    mut user_words: i64,
+    mut assistant_words: i64,
+    mut seen: Map<str, bool>,
+) -> bool {
+    let key = "${m.id}:${m.role}:${m.text_content}"
+    if key != "0::" {
+        if seen.lookup(key).is_some() { return false }
+        seen.insert(move key, true)
+    }
+    let text = clean_message_text(m.text_content)
+    if text.is_empty() { return false }
+    let words = word_count(text)
+    if m.role == "user" {
+        if user_words >= 650 { return false }
+        let clipped = if user_words + words > 650 { truncate_words(text, 650 - user_words) } else { text }
+        user_words += word_count(clipped)
+        lines.push("User: $clipped")
+        return true
+    }
+    if m.role == "assistant" {
+        if assistant_words >= 300 { return false }
+        let clipped = if assistant_words + words > 300 { truncate_words(text, 300 - assistant_words) } else { text }
+        assistant_words += word_count(clipped)
+        lines.push("Assistant: $clipped")
+        return true
+    }
+    false
+}
+
+priv fn is_trim_punct(b: u8) -> bool {
+    if b == 38u8 || b == 47u8 { return false } // preserve '&' and '/'
+    (b >= 33u8 && b <= 47u8) || (b >= 58u8 && b <= 64u8) || (b >= 91u8 && b <= 96u8) || (b >= 123u8 && b <= 126u8)
+}
+
+pub fn normalize_title(raw: str) -> str {
+    let s = raw.trim()
+    while s.starts_with("\"") || s.starts_with("'") { s = s[1..].clone() }
+    while s.ends_with("\"") || s.ends_with("'") { s = s[..s.len() - 1].clone() }
+    let bytes = std.bytes.of_str(s)
+    let end = bytes.len()
+    while end > 0 && is_trim_punct(bytes[end - 1]) { end -= 1 }
+    std.text.join(split_words(s[..end].clone()), " ").trim()
+}
+
+pub fn is_generic_title(s: str) -> bool {
+    let norm = std.text.lower(s.trim())
+    for g in [
+        "general discussion",
+        "brainstorming ideas",
+        "technical help",
+        "follow-up question",
+        "help with",
+        "discussion about",
+        "question about",
+        "fix web issue",
+        "making it better",
+        "fixing this issue",
+    ] {
+        if norm == g || norm.starts_with("$g ") { return true }
+    }
+    false
+}
+
+pub fn acceptable_candidate(c: TitleCandidate) -> bool {
+    if c.short_title.trim().is_empty() || c.long_title.trim().is_empty() { return false }
+    if c.confidence > 0.0 && c.confidence < 0.45 { return false }
+    let sw = word_count(c.short_title)
+    if sw < 2 || sw > 8 { return false }
+    let lw = word_count(c.long_title)
+    if lw < 5 || lw > 18 { return false }
+    if is_generic_title(c.short_title) || is_generic_title(c.long_title) { return false }
+    true
+}
+
+pub fn parse_candidate(raw: str) -> Result<TitleCandidate, str> {
+    let cleaned = raw.trim()
+    if cleaned.starts_with("```json") { cleaned = cleaned[7..].clone() }
+    else if cleaned.starts_with("```") { cleaned = cleaned[3..].clone() }
+    if cleaned.ends_with("```") { cleaned = cleaned[..cleaned.len() - 3].clone() }
+    cleaned = cleaned.trim()
+    if (try cleaned.find("{")).ok() is .Some(start) { cleaned = cleaned[start..].clone() }
+    if (try cleaned.rfind("}")).ok() is .Some(end) { cleaned = cleaned[..end + 1].clone() }
+    parse_candidate_json(cleaned) catch { _ => .Err("parse title json: invalid JSON object") }
+}
+
+priv fn parse_candidate_json(doc: str) -> Result<TitleCandidate, str> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(doc)
+    if root.kind()? != .Object { return .Err("parse title json: expected object") }
+    let cand = TitleCandidate {}
+    while (root.next_field()?) is .Some(field) {
+        match field.key_str()? {
+            "short_title" => {
+                if field.value.kind()? == .Str {
+                    cand.short_title = normalize_title(field.value.as_str()?)
+                }
+            },
+            "long_title" => {
+                if field.value.kind()? == .Str {
+                    cand.long_title = normalize_title(field.value.as_str()?)
+                }
+            },
+            "confidence" => {
+                if field.value.kind()? == .Number {
+                    cand.confidence = field.value.as_f64()?
+                }
+            },
+            _ => {},
+        }
+    }
+    .Ok(move cand)
+}
+
+priv fn format_conf_2(v: f64) -> str {
+    let scaled = std.f64.round(v * 100.0).to_i64()
+    let neg = scaled < 0
+    let abs_s = if neg { -scaled } else { scaled }
+    let whole = abs_s / 100
+    let frac = abs_s % 100
+    let frac_s = if frac < 10 { "0$frac" } else { "$frac" }
+    if neg { "-$whole.$frac_s" } else { "$whole.$frac_s" }
+}
+
+priv fn generate_title_candidate(
+    watcher: std.sys.SignalWatcher,
+    base: str,
+    model: str,
+    messages: [TitleMessage],
+) -> Result<Result<TitleCandidate, str>, str>
+needs { image.Native, render.markdown.Parser, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
+    let slice = build_conversation_slice(messages)
+    if slice.trim().is_empty() {
+        return .Err("no usable conversation text")
+    }
+    let prompt = "Produce two session titles from this conversation slice.\n\nRules:\n- short_title: 2 to 8 words\n- long_title: 5 to 18 words\n- be specific, concrete, and friendly\n- prefer the main task, decision, or topic\n- do not use filler like \"Help with\", \"Discussion about\", or \"Question about\"\n- do not mention \"session\", \"chat\", or \"conversation\"\n- if the content is too trivial or unclear, return null for both titles and 0 confidence\n- return JSON only\n\nJSON schema:\n{\"short_title\":\"string|null\",\"long_title\":\"string|null\",\"confidence\":0.0}\n\nConversation slice:\n$slice"
+    let prot = app.memory.MemoryProtection {}
+    let text = app.memory.run_llm_text_request(
+        watcher, base, model,
+        "You generate concise, specific titles and reply exactly as requested.",
+        prompt, 0, prot,
+    )?
+    let cand = parse_candidate(text)?
+    if !acceptable_candidate(cand) {
+        let reason = "generated titles rejected: short=\"${cand.short_title}\" (${word_count(cand.short_title)} words) long=\"${cand.long_title}\" (${word_count(cand.long_title)} words) conf=${format_conf_2(cand.confidence)}"
+        return .Ok(.Err(move reason))
+    }
+    .Ok(.Ok(move cand))
+}
+
+pub fn autotitle_main(fs: cli.FlagSet, options: session.Options, config_path_arg: str) -> u8
+needs { app.memory.SqlNative, config.Yaml, agents.profile.Native, image.Native, render.markdown.Parser, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
+    let limit = if fs.changed("limit") { cmd.flag_int(fs, "limit") } else { 50 }
+    let dry_run = cmd.flag_bool(fs, "dry-run")
+    let force = cmd.flag_bool(fs, "force")
+    let verbose = cmd.flag_bool(fs, "verbose")
+    let min_age_ns = app.memory.flag_duration(fs, "min-age")
+
+    let db = match resolve_sessions_db_path(options, config_path_arg) {
+        .Ok(v) => v,
+        .Err(e) => return cmd.cli_error(e),
+    }
+    if db == ":memory:" || !(std.sys.Fs.exists(db) catch { _ => false }) {
+        print_out("No sessions found.\n")
+        return 0u8
+    }
+    let cols = match inspect_columns(db) {
+        .Ok(c) => c,
+        .Err(e) => return cmd.cli_error("list sessions: $e"),
+    }
+    let cfg = match config.load_config(config_path_arg) {
+        .Ok(c) => c,
+        .Err(e) => return cmd.cli_error(e),
+    }
+    let summaries = match list_sessions_filtered(db, cols, "", "", "", "", limit) {
+        .Ok(r) => r,
+        .Err(e) => return cmd.cli_error("list sessions: $e"),
+    }
+    if summaries.is_empty() {
+        print_out("No sessions found.\n")
+        return 0u8
+    }
+
+    let now_ns = app.memory.now_epoch_ns()
+    let candidates: Vec<SessionRecord> = []
+    let skips = AutotitleSkipStats {}
+
+    for sess in summaries {
+        if sess.message_count == 0 { continue }
+        let updated_ns = app.memory.parse_timestamp_ns(sess.updated_at) ?? 0
+        if min_age_ns > 0 && updated_ns > 0 && (now_ns - updated_ns) < min_age_ns {
+            skips.recent += 1
+            continue
+        }
+        if !sess.name.is_empty() && !sess.generated_short_title.is_empty() && !force {
+            skips.custom_name += 1
+            continue
+        }
+        if !sess.generated_short_title.is_empty() && !force {
+            skips.already_titled += 1
+            continue
+        }
+        if !sess.title_skipped_at.is_empty() && !force {
+            let skipped_ns = app.memory.parse_timestamp_ns(sess.title_skipped_at) ?? 0
+            if skipped_ns > 0 && updated_ns <= skipped_ns {
+                skips.trivial += 1
+                continue
+            }
+        }
+        candidates.push(sess.clone())
+    }
+
+    if candidates.is_empty() {
+        print_out("No sessions need titles.\n")
+        print_skip_summary(skips, min_age_ns)
+        return 0u8
+    }
+
+    let watcher = std.sys.Signals.open([.Hup, .Quit]) catch { _ => return cmd.cli_error("cannot watch terminal signals") }
+    defer { try std.sys.Signals.close(move watcher) }
+
+    let (_, model_name, base) = match app.memory.resolve_memory_provider_route(cfg, config_path_arg, "", true, watcher) {
+        .Ok(r) => r,
+        .Err(e) => return cmd.cli_error(e),
+    }
+
+    let generated: i64 = 0
+    for sess in candidates {
+        let messages = match load_title_messages(db, sess.id) {
+            .Ok(m) => m,
+            .Err(e) => {
+                print_err("#${sess.number} messages failed: $e\n")
+                continue
+            },
+        }
+        let current_raw = preferred_short_title(sess)
+        let current = if current_raw.trim().is_empty() { "Untitled" } else { current_raw }
+
+        match generate_title_candidate(watcher, base, model_name, messages.view_of()) {
+            .Err(e) => {
+                skips.generation_errs += 1
+                print_err("#${sess.number} generation failed: $e\n")
+            },
+            .Ok(.Err(reason)) => {
+                skips.rejected += 1
+                if verbose { print_err("#${sess.number} rejected: $reason\n") }
+                if !dry_run {
+                    if mark_title_skipped(db, cols, sess.id, app.memory.now_rfc3339()) is .Err(e) {
+                        print_err("#${sess.number} skip-mark failed: $e\n")
+                    }
+                }
+            },
+            .Ok(.Ok(cand)) => {
+                print_out("#${sess.number}\n  current: $current\n  short:   ${cand.short_title}\n  long:    ${cand.long_title}\n")
+                if !dry_run {
+                    let basis_seq: i64 = if messages.is_empty() { 0 } else { messages[messages.len() - 1].sequence }
+                    let ts = app.memory.now_rfc3339()
+                    if update_generated_title(db, cols, sess.id, cand.short_title, cand.long_title, ts, basis_seq) is .Err(e) {
+                        print_out("  save:    failed ($e)\n\n")
+                        continue
+                    }
+                    print_out("  save:    ok\n")
+                    generated += 1
+                }
+                print_out("\n")
+            },
+        }
+    }
+
+    print_skip_summary(skips, min_age_ns)
+    if !dry_run {
+        print_out("Saved titles for $generated sessions.\n")
+    } else {
+        print_out("Generated titles for $generated sessions (dry run).\n")
+    }
+    0u8
+}
+
+test "parse_candidate and acceptable_candidate match Go sessiontitle rules" {
+    let raw = "```json\n{\"short_title\": \"Auth Middleware Refactor!\", \"long_title\": \"Refactor OAuth middleware token refresh and retry logic.\", \"confidence\": 0.92}\n```"
+    let .Ok(c) = parse_candidate(raw) else { assert false; return }
+    assert c.short_title == "Auth Middleware Refactor"
+    assert c.long_title == "Refactor OAuth middleware token refresh and retry logic"
+    assert acceptable_candidate(c)
+
+    let generic = TitleCandidate {
+        short_title: "Help with auth",
+        long_title: "Discussion about fixing authentication tokens in production",
+        confidence: 0.9,
+    }
+    assert !acceptable_candidate(generic)
+
+    let low_conf = TitleCandidate {
+        short_title: "OAuth Refactor",
+        long_title: "Refactor OAuth middleware token refresh and retry logic",
+        confidence: 0.2,
+    }
+    assert !acceptable_candidate(low_conf)
+}

@@ -25,11 +25,90 @@ needs { image.Native, std.sys.Clock, std.sys.Signals } {
     .Ok(true)
 }
 
-pub fn transfer(profile: Profile, mut chat: app.serve.sessions.Chat, exec_chat: app.serve.sessions.Chat, input: app.serve.sessions.Input, slot: app.serve.sessions.Slot, path: str, mut pending_swap: Option<app.serve.modelswap.Switch>, mut out: app.ask.Output) -> Result<TurnResult,str>
-needs { classify.transport.Native, image.Native, mcp.Native, config.Yaml, render.markdown.Parser, agents.profile.Native, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
+priv struct McpAsyncJob {
+    op: str,
+    payload: str,
+    cancel_fd: i32,
+}
+
+priv fn mcp_async_worker(move job: McpAsyncJob) -> Result<str, str> needs { mcp.Native } {
+    mcp.native(job.op, job.payload, job.cancel_fd)
+}
+
+/// Run an MCP native operation (`"open"` or `"call"`) off the web server loop
+/// so HTTP requests keep answering and Stop/timeout cancels via `mp_cancel_fd`.
+/// Outer `.Err` is a turn cancellation/timeout; inner `.Err` is an MCP failure.
+priv fn mcp_async(watcher: std.sys.SignalWatcher, op: str, payload: str, mut out: app.ask.Output) -> Result<Result<str, str>, str>
+needs { mcp.Native, image.Native, std.sys.Threads, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 }) catch {
+        _ => return .Err("cannot open MCP cancel socket"),
+    }
+    let port = std.sys.Net.local_port(listener) catch {
+        _ => { std.sys.Net.close_quiet(move listener); return .Err("cannot inspect MCP cancel socket") },
+    }
+    let writer = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), std.sys.poll_timespec(.Some(1_000_000_000))) catch {
+        _ => { std.sys.Net.close_quiet(move listener); return .Err("cannot connect MCP cancel socket") },
+    }
+    let reader = std.sys.Net.accept(listener) catch {
+        _ => {
+            std.sys.Net.close_quiet(move writer)
+            std.sys.Net.close_quiet(move listener)
+            return .Err("cannot accept MCP cancel socket")
+        },
+    }
+    std.sys.Net.close_quiet(move listener)
+    let cancel_fd = reader.borrow().raw_fd()
+    let wake = std.bytes.of_str("x")
+    let thread = match std.sys.Thread.spawn(
+        McpAsyncJob { op: op.clone(), payload: payload.clone(), cancel_fd },
+        std.sys.Thread.Options {},
+        mcp_async_worker,
+    ) {
+        .Ok(t) => move t,
+        .Err(_) => {
+            std.sys.Net.close_quiet(move writer)
+            std.sys.Net.close_quiet(move reader)
+            return .Err("cannot start MCP worker thread")
+        },
+    }
+    let poll = std.sys.Poll.open() catch {
+        _ => {
+            let _ = try std.sys.Net.send(writer, wake.view_of())
+            let _ = std.sys.Thread.join(move thread)
+            std.sys.Net.close_quiet(move writer)
+            std.sys.Net.close_quiet(move reader)
+            return .Err("cannot wait for MCP operation")
+        },
+    }
+    defer { try std.sys.Poll.close(mut poll) }
+    loop {
+        if std.sys.Thread.is_finished(thread) {
+            let res = std.sys.Thread.join(move thread)
+            std.sys.Net.close_quiet(move writer)
+            std.sys.Net.close_quiet(move reader)
+            return .Ok(move res)
+        }
+        match round_check(watcher, mut out) {
+            .Err(reason) => {
+                let _ = try std.sys.Net.send(writer, wake.view_of())
+                let _ = std.sys.Thread.join(move thread)
+                std.sys.Net.close_quiet(move writer)
+                std.sys.Net.close_quiet(move reader)
+                return .Err(move reason)
+            },
+            .Ok(_) => {},
+        }
+        let events: Vec<std.sys.PollEvent> = []
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(15000000)) catch { _ => 0u64 }
+    }
+}
+
+pub fn transfer(profile: Profile, mut chat: app.serve.sessions.Chat, exec_chat: app.serve.sessions.Chat, input: app.serve.sessions.Input, slot: app.serve.sessions.Slot, path: str, mut pending_swap: Option<app.serve.modelswap.Switch>, mut children: app.serve.childlifecycle.Lifecycle, store_path: str, config_file: str, mut out: app.ask.Output, mcp_servers: str = "") -> Result<TurnResult,str>
+needs { classify.transport.Native, image.Native, mcp.Native, session.Native, config.Yaml, render.markdown.Parser, agents.profile.Native, std.sys.Threads, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
     // Startup still pins the agent and its exact workspace/tool ceiling.
     // A user model switch or committed refusal handover may select another route.
     let defs = app.serve.childlifecycle.spawn_definitions(profile)?
+    let skill_defs = skills.tool_defs(profile.skill_run)
     let prepared = app.serve.uploads.attachment_round_prepare(chat,profile.system,input)?
     let rounds: Vec<HistoryRound> = []
     let ids: Set<str> = Set.new()
@@ -43,13 +122,43 @@ needs { classify.transport.Native, image.Native, mcp.Native, config.Yaml, render
     out.flags.tool_output_chars = llm.engine.tool_output_limit(profile.cfg.profiles.settings_json)
     let watcher = std.sys.Signals.open([.Hup, .Quit]) catch { _ => return .Err("signals") }
     defer { try std.sys.Signals.close(move watcher) }
+    let mcp_opened = false
+    let mcp_defs = ""
+    if !mcp_servers.is_empty() {
+        let mcp_cfg_path = if !path.is_empty() { path.clone() } else { config_file.clone() }
+        let open_req = "{\"sources\":[],\"strict\":false,\"yaml\":${std.json.encode(mcp_cfg_path)},\"timeout\":30000,\"servers\":${std.json.encode(mcp_servers)}}"
+        let raw_defs = (mcp_async(watcher, "open", open_req, mut out)?)?
+        mcp_opened = true
+        mcp_defs = if raw_defs == "[]" { "" } else { move raw_defs }
+    }
+    defer { if mcp_opened { mcp.close() } }
     let active_chat = exec_chat.clone()
+    let lifecycle_ctx: Option<app.serve.childlifecycle.LifecycleContext> = if profile.managed_children && !profile.spawn {
+        let req = app.serve.childlifecycle.ChildRequest {
+            parent_provider: active_chat.provider.clone(),
+            parent_model: app.serve.sessions.model_selector(active_chat),
+            parent_session: chat.id.clone(),
+            cwd: profile.tools.workspace.clone(),
+            config_path: if !path.is_empty() { path.clone() } else { config_file.clone() },
+            approval_mode: app.serve.childlifecycle.approval_mode(profile.guard),
+            approval_user: input.text.clone(),
+            web_approval: !profile.guard.yolo,
+        }
+        .Some(app.serve.childlifecycle.LifecycleContext {
+            request: move req,
+            settings: profile.run.clone(),
+            store_path: store_path.clone(),
+            origin: "web",
+        })
+    } else { .None }
     let base = app.serve.sessions.open_provider(profile.cfg,path,active_chat,watcher,mut out)?
     defer { let _ = image.Native.provider_finish_turn() }
     let handover = llm.engine.RefusalHandover.new(profile.cfg,path)
     out.web_agent = true
     loop {
         let wire = request(prepared.history,app.serve.sessions.model_selector(active_chat),defs,prepared.users.view_of())?
+        let wire = if mcp_defs.is_empty() { move wire } else { mcp.mcp_body(wire, mcp_defs)? }
+        let wire = if skill_defs.is_empty() { move wire } else { mcp.mcp_body(wire, skill_defs)? }
         if wire.len() > 1048576 { return .Err("web agent history too large") }
         let _ = round_check(watcher,mut out)?
         let got = app.ask.receive(watcher,mut out,base,wire,rounds.len())
@@ -61,6 +170,11 @@ needs { classify.transport.Native, image.Native, mcp.Native, config.Yaml, render
                 pending_swap = .None
                 let _ = app.serve.sessions.commit_handover(mut chat,input,slot,profile.cfg,route,rounds.view_of(),mut out)?
                 active_chat = chat.clone()
+                if std.mem.replace<Option<app.serve.childlifecycle.LifecycleContext>>(mut lifecycle_ctx, .None) is .Some(ctx) {
+                    ctx.request.parent_provider = active_chat.provider.clone()
+                    ctx.request.parent_model = app.serve.sessions.model_selector(active_chat)
+                    lifecycle_ctx = .Some(move ctx)
+                }
                 base = route.base.clone()
                 continue
             },
@@ -102,24 +216,71 @@ needs { classify.transport.Native, image.Native, mcp.Native, config.Yaml, render
             spawn_attempted = true
             pairs.push(app.serve.childlifecycle.round_spawn(watcher,mut out,profile,calls[0],attempt)?)
         } else {
-            let plans: Vec<ToolPlan> = []
+            let plans: Vec<Option<ToolPlan>> = []
             for call in calls {
-                let plan = tools_plan(profile.tools,call)?
-                // Validate the activity payload before any call in the batch runs.
-                if plan.arguments.len() > 8192 { return .Err("web agent tool arguments exceed activity limit") }
-                plans.push(move plan)
+                if !skill_defs.is_empty() && skills.is_runtime_tool(call.name) {
+                    if call.arguments.len() > 8192 { return .Err("web agent tool arguments exceed activity limit") }
+                    plans.push(.None)
+                } else if !mcp_defs.is_empty() && mcp.known(call.name) {
+                    if call.arguments.len() > 16384 { return .Err("web agent tool arguments exceed activity limit") }
+                    if mcp.native("preview", call.arguments).is_err() { return .Err("invalid MCP tool arguments") }
+                    plans.push(.None)
+                } else if lifecycle_ctx.is_some() && app.serve.childlifecycle.lifecycle_tool(call.name) &&
+                    tools.local_contains(profile.names, call.name) {
+                    if call.arguments.len() > 16384 { return .Err("web agent tool arguments exceed activity limit") }
+                    plans.push(.None)
+                } else {
+                    let plan = tools_plan(profile.tools,call)?
+                    // Validate the activity payload before any call in the batch runs.
+                    if plan.arguments.len() > 8192 { return .Err("web agent tool arguments exceed activity limit") }
+                    plans.push(.Some(move plan))
+                }
             }
             for i in 0..calls.len() {
                 let call = calls[i]
-                let plan = plans[i]
                 let _ = round_check(watcher,mut out)?
-                if !tool_start(mut out,call.id,call.name,plan.arguments) { return .Err("cannot publish web agent tool activity") }
-                let result = tools.local_web(watcher,plan,mut out,call.id)?
-                if !tool_end(mut out,call.id,!result.is_error) { return .Err("cannot publish web agent tool result") }
-                pairs.push(HistoryPair {
-                    id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone(),
-                    result: result.text.clone(), failed: result.is_error,
-                })
+                if plans[i] is .Some(plan) {
+                    if !tool_start(mut out,call.id,call.name,plan.arguments) { return .Err("cannot publish web agent tool activity") }
+                    let result = tools.local_web(watcher,plan,mut out,call.id)?
+                    if !tool_end(mut out,call.id,!result.is_error) { return .Err("cannot publish web agent tool result") }
+                    pairs.push(HistoryPair {
+                        id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone(),
+                        result: result.text.clone(), failed: result.is_error,
+                    })
+                } else if !skill_defs.is_empty() && skills.is_runtime_tool(call.name) {
+                    if !tool_start(mut out,call.id,call.name,call.arguments) { return .Err("cannot publish web agent tool activity") }
+                    let (text, failed) = match skills.dispatch(profile.skill_run, call.name, call.arguments) {
+                        .Ok(v) => (v, false),
+                        .Err(e) => (e, true),
+                    }
+                    let is_err = failed || text.contains("\"error\":{\"type\":")
+                    if !tool_end(mut out,call.id,!is_err) { return .Err("cannot publish web agent tool result") }
+                    pairs.push(HistoryPair {
+                        id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone(),
+                        result: move text, failed: is_err,
+                    })
+                } else if !mcp_defs.is_empty() && mcp.known(call.name) {
+                    if !tool_start(mut out,call.id,call.name,call.arguments) { return .Err("cannot publish web agent tool activity") }
+                    let mcp_req = "{\"name\":${std.json.encode(call.name)},\"arguments\":${call.arguments}}"
+                    let mcp_res = mcp_async(watcher, "call", mcp_req, mut out)?
+                    let (text, failed) = match move mcp_res {
+                        .Ok(v) => (v, false),
+                        .Err(e) => ("MCP error: $e", true),
+                    }
+                    if !tool_end(mut out,call.id,!failed) { return .Err("cannot publish web agent tool result") }
+                    pairs.push(HistoryPair {
+                        id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone(),
+                        result: move text, failed,
+                    })
+                } else if lifecycle_ctx is .Some(ctx) {
+                    if !tool_start(mut out,call.id,call.name,call.arguments) { return .Err("cannot publish web agent tool activity") }
+                    let result = app.serve.childlifecycle.web_lifecycle_call(watcher,mut children,profile.cfg,ctx,call,mut out)?
+                    if !tool_end(mut out,call.id,!result.is_error) { return .Err("cannot publish web agent tool result") }
+                    pairs.push(HistoryPair {
+                        id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone(),
+                        result: result.text.clone(), failed: result.is_error,
+                    })
+                }
             }
         }
         // Pair each real tool result (or explicit denial) with the original

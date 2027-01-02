@@ -542,7 +542,7 @@ out:
     return rc;
 }
 
-static int open_session_ro(const char *raw_path, sqlite3 **out_db) {
+static int open_session_db(const char *raw_path, sqlite3 **out_db, int write) {
     char resolved[PATH_MAX];
     if (resolve_db_path(raw_path, resolved))
         return -1;
@@ -553,7 +553,7 @@ static int open_session_ro(const char *raw_path, sqlite3 **out_db) {
     int ro_fallback = 0;
     if (sqlite3_open_v2(resolved, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW, NULL) != SQLITE_OK) {
         if (db) { sqlite3_close(db); db = NULL; }
-        if (sqlite3_open_v2(resolved, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOFOLLOW, NULL) != SQLITE_OK) {
+        if (write || sqlite3_open_v2(resolved, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOFOLLOW, NULL) != SQLITE_OK) {
             if (db) sqlite3_close(db);
             return -1;
         }
@@ -564,8 +564,10 @@ static int open_session_ro(const char *raw_path, sqlite3 **out_db) {
         sqlite3_file_control(db, "main", SQLITE_FCNTL_PERSIST_WAL, &persist);
     }
     sqlite3_busy_timeout(db, 5000);
-    if (db_register_timestamp(db) ||
-        db_exec(db, "PRAGMA trusted_schema=OFF;PRAGMA query_only=ON;BEGIN")) {
+    const char *init_sql = write
+        ? "PRAGMA trusted_schema=OFF;PRAGMA foreign_keys=ON;BEGIN IMMEDIATE"
+        : "PRAGMA trusted_schema=OFF;PRAGMA query_only=ON;BEGIN";
+    if (db_register_timestamp(db) || db_exec(db, init_sql)) {
         sqlite3_close(db);
         return -1;
     }
@@ -608,8 +610,9 @@ uint64_t term_memory_sql(const uint8_t *input, size_t len, uint8_t *out, size_t 
             json_decref(req);
             return sql_reply_err(out, cap, "open memory store failed");
         }
-    } else if (!strcmp(mode, "session_ro")) {
-        if (open_session_ro(db_path, &m.db)) {
+    } else if (!strcmp(mode, "session_ro") || !strcmp(mode, "session_rw")) {
+        write = !strcmp(mode, "session_rw");
+        if (open_session_db(db_path, &m.db, write)) {
             json_decref(req);
             return sql_reply_err(out, cap, "open session store failed");
         }

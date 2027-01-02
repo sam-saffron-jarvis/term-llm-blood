@@ -483,7 +483,7 @@ struct runtime_child {
     char *agent, *cwd, *approval_buf;
     size_t approval_used;
     uint64_t approval_expires_ms;
-    bool approval_pending;
+    bool approval_pending, approval_web;
     bool started, done, cancelled, complete, line_overflow;
     background_steer *steer;
     size_t used, allocated, text_len;
@@ -670,7 +670,8 @@ static struct runtime_child *runtime_start(const char *wire, const char **error)
     child = calloc(1,sizeof(*child));
     if (!child) goto done;
     child->ready = child->output = child->approval = -1;
-    if (approval_terminal()) {
+    child->approval_web = json_is_true(json_object_get(request, "web_approval"));
+    if (approval_terminal() || child->approval_web) {
         // No named endpoint or environment token. Only this fork inherits one
         // endpoint; all unrelated descriptors are closed before exec.
         if (approval_budget) {
@@ -978,7 +979,7 @@ static const char *approval_read(void)
 static bool approval_endpoint(struct runtime_child *child)
 {
     if (child->approval < 0 || child->cancelled || child->done) return false;
-    if (!approval_terminal() || (child->approval_expires_ms && approval_now_ms() >= child->approval_expires_ms)) {
+    if ((!approval_terminal() && !child->approval_web) || (child->approval_expires_ms && approval_now_ms() >= child->approval_expires_ms)) {
         runtime_close_fd(&child->approval);
         return false;
     }
@@ -1003,11 +1004,12 @@ static bool approval_live(struct runtime_child *child)
     return false;
 }
 
-static uint64_t approval_next(uint8_t *out, size_t cap)
+static uint64_t approval_next(const uint8_t *only, size_t len, uint8_t *out, size_t cap)
 {
-    if (!approval_terminal()) return runtime_reply(true,"",out,cap);
     for (struct runtime_child *child = runtime_children; child; child = child->next) {
-        if (!approval_endpoint(child) || child->approval_pending) continue;
+        char id[32];
+        int id_len = snprintf(id,sizeof id,"%" PRIu64,child->id);
+        if ((len && (len != (size_t)id_len || memcmp(only,id,len))) || !approval_endpoint(child) || child->approval_pending) continue;
         ssize_t n = recv(child->approval,child->approval_buf + child->approval_used,
             RUNTIME_MAX_APPROVAL - child->approval_used,MSG_DONTWAIT);
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) continue;
@@ -1017,8 +1019,6 @@ static uint64_t approval_next(uint8_t *out, size_t cap)
         if (!end && child->approval_used < RUNTIME_MAX_APPROVAL) continue;
         json_t *call = end == child->approval_buf + child->approval_used - 1 ?
             json_loadb(child->approval_buf,child->approval_used-1,JSON_REJECT_DUPLICATES,NULL) : NULL;
-        char id[32];
-        snprintf(id,sizeof id,"%" PRIu64,child->id);
         json_t *prompt = approval_shape(call) ? json_pack("{s:s,s:s,s:s,s:O}",
             "id",id,"agent",child->agent,"cwd",child->cwd,"call",call) : NULL;
         char *wire = prompt ? json_dumps(prompt,JSON_COMPACT | JSON_ENSURE_ASCII) : NULL;
@@ -1048,7 +1048,7 @@ uint64_t term_child_runtime(const uint8_t *op, size_t op_len, const uint8_t *pay
     if (RUNTIME_OP("approval_send")) return runtime_reply(approval_send(payload,len),"",out,cap);
     if (RUNTIME_OP("approval_read")) return runtime_reply(true,approval_read(),out,cap);
     if (RUNTIME_OP("approval_abort")) { approval_abort(); return runtime_reply(true,"",out,cap); }
-    if (RUNTIME_OP("approval_next")) return approval_next(out,cap);
+    if (RUNTIME_OP("approval_next")) return approval_next(payload,len,out,cap);
     if (RUNTIME_OP("ready")) {
         if (!runtime_validated || write(RUNTIME_READY,"R",1) != 1) return runtime_reply(false,"child startup acknowledgement failed",out,cap);
         close(RUNTIME_READY);

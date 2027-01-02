@@ -23,7 +23,7 @@ pub struct Options {
 @derive(std.Json)
 priv struct Config { file: str, web: bool, jobs: bool, api: bool, base: str, token: str, title: str, yes: str, no: str, approvals: bool = false, uploads: bool = false, upload_owner: str = "", }
 @derive(std.Json)
-pub struct Request { method: str, path: str, query: str, sid: str, request_key: str, body: str, body_b64: bool = false, handle: u64 = 0, selected_owner: str = "", content_type: str = "", range: str = "", cookie: str = "", api_key: str = "", if_none_match: str = "", attention_source: str = "", auth_ok: bool = false, head: bool = false, }
+pub struct Request { method: str, path: str, query: str, sid: str, draft_id: str = "", request_key: str, body: str, body_b64: bool = false, handle: u64 = 0, selected_owner: str = "", content_type: str = "", range: str = "", cookie: str = "", api_key: str = "", if_none_match: str = "", attention_source: str = "", auth_ok: bool = false, head: bool = false, }
 
 @derive(std.Json)
 priv struct QueuedJobServiceStart { file: str, parent: str, workspace: str, endpoint: str }
@@ -55,7 +55,7 @@ pub fn display_name(cfg: cmd.CliConfig, name: str) -> str {
     try { std.json.Cursor.new(cfg.provider_json).field(name)?.str_or("display_name","")? } catch { _ => "" }
 }
 
-priv fn dispatch(req: Request, name: str, model: str, cfg: cmd.CliConfig, path: str, agents_state: app.serve.webagents.ServerAgents, jobs: bool, files_dir: str, web_push: WebPushConfig, token: str, mut runs: app.serve.sessions.Runs) needs { classify.transport.Native, agents.profile.Native, mcp.Native, config.Yaml, image.Native, render.markdown.Parser, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.os.Libc } {
+priv fn dispatch(req: Request, name: str, model: str, cfg: cmd.CliConfig, path: str, agents_state: app.serve.webagents.ServerAgents, jobs: bool, files_dir: str, web_push: WebPushConfig, token: str, mut runs: app.serve.sessions.Runs) needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, mcp.Native, session.Native, config.Yaml, image.Native, render.markdown.Parser, std.sys.Threads, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Process, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc } {
     if req.path.starts_with("/files/") {
         handle_files(req, files_dir, token)
         return
@@ -115,6 +115,10 @@ priv fn dispatch(req: Request, name: str, model: str, cfg: cmd.CliConfig, path: 
         return
     }
     if req.path.starts_with("/v1/sessions/") {
+        if app.serve.sessions.mcp_route(req, agents_state, mut runs) is .Some((code, body)) {
+            if code == 405 { send_allow("GET, PATCH", body) } else { send(code, body) }
+            return
+        }
         let sub = req.path[13..]
         if (try sub.strip_suffix("/attention/seen")) is .Ok(sid) && !sid.is_empty() && !sid.contains("/") {
             app.serve.sessions.handle_attention_write(req, sid, false)
@@ -171,7 +175,7 @@ priv fn dispatch(req: Request, name: str, model: str, cfg: cmd.CliConfig, path: 
     send(405, app.serve.sessions.openai_error("invalid_request_error", "method not allowed"))
 }
 
-pub fn web_main(args: [str], path: str) -> u8 needs { classify.transport.Native, mcp.Native, config.Yaml, image.Native, render.markdown.Parser, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, agents.profile.Native, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.os.Libc } {
+pub fn web_main(args: [str], path: str) -> u8 needs { app.memory.SqlNative, classify.transport.Native, mcp.Native, session.Native, config.Yaml, image.Native, render.markdown.Parser, std.sys.Threads, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, agents.profile.Native, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.os.Libc } {
     let opts = match parse(args) {
         .Ok(v) => v,
         .Err(e) => return cmd.cli_error(e),
@@ -189,7 +193,7 @@ pub fn web_main(args: [str], path: str) -> u8 needs { classify.transport.Native,
         }
     }
     defer { let _ = image.Native.close() }
-    defer { let _ = mcp.Native.local_close() }
+    defer { mcp.close(); let _ = mcp.Native.local_close() }
     let source = if snapshot is .Some(text) {
         match config.parse_config(text) {
             .Ok(value) => move value,
@@ -375,6 +379,9 @@ pub fn web_main(args: [str], path: str) -> u8 needs { classify.transport.Native,
         .Ok(value) => value,
         .Err(e) => return cmd.cli_error(e),
     }
+    let store_path = if opts.web && cfg.sessions_enabled {
+        session.session_path(cfg.sessions_path).ok() ?? ""
+    } else { "" }
     let runs = app.serve.sessions.Runs {
         display: display_name(cfg,name),
         catalog_json: catalog_json.clone(),
@@ -384,6 +391,24 @@ pub fn web_main(args: [str], path: str) -> u8 needs { classify.transport.Native,
         response_timeout_ns,
         sessions_enabled: cfg.sessions_enabled,
         web_push_key_id: if web_push.public_key.is_empty() { "" } else { web_push_key_id(web_push.public_key) },
+        store_path: store_path.clone(),
+    }
+    defer {
+        let sids: Vec<str> = []
+        for (sid, _) in runs.children.entries() { sids.push(sid.clone()) }
+        for sid in sids {
+            if runs.children.remove(sid) is .Some(host) {
+                app.serve.childlifecycle.lifecycle_stop(
+                    mut host,
+                    app.serve.childlifecycle.LifecycleContext {
+                        request: app.serve.childlifecycle.ChildRequest { parent_session: sid.clone() },
+                        store_path: store_path.clone(),
+                        origin: "web",
+                    },
+                    false,
+                )
+            }
+        }
     }
     let idle_ticks: u64 = 0
     loop {
