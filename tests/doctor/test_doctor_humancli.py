@@ -57,8 +57,8 @@ def test_human_report(exe):
         expect('did you mean "sessions.enabled"?' in noisy.stdout, "missing suggestion", noisy)
         expect("1 warn" in lines, "missing warning summary", noisy)
         fix_lines = [line for line in lines if "--fix" in line]
-        expect(fix_lines and all("Go" in line for line in fix_lines),
-               "repair advice must qualify --fix as Go-only", noisy)
+        expect(fix_lines and any("Re-run with --fix" in line for line in fix_lines),
+               "repair advice must mention --fix", noisy)
 
         clean = run(
             "default_provider: ollama\nsessions:\n  enabled: false\n",

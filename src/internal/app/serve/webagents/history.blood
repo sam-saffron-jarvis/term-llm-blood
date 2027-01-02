@@ -53,6 +53,11 @@ pub fn agent_history(chat: app.serve.sessions.Chat, system: str, text: str, skil
     history
 }
 
+priv fn safe_web_text(text: str, cap: u64) -> str {
+    let clean = session.strip_controls(text)
+    clean[..clean.floor_char_boundary(std.num.min(cap, clean.len()))].clone()
+}
+
 // Reuse CLI continuity filtering, but never retain private reasoning or error
 // details. The live provider follow-up sees actual results; the next turn sees
 // only screened evidence, never an instruction to re-execute a stored call.
@@ -126,11 +131,12 @@ pub fn history_retain(rounds: [HistoryRound], workspace: str = "") -> Vec<Histor
                 let .Some(safe) = session.continuity.safe_pair(pair.id,pair.name,pair.arguments,pair.result,completed,workspace) else { break }
                 let result = if pair.failed { "[Historical tool attempt did not run successfully.]" } else { safe.result.clone() }
                 pairs.push(HistoryPair { id: safe.id.clone(), name: safe.name.clone(), arguments: safe.arguments.clone(), result: move result, failed: pair.failed })
-            } else if pair.name == "shell" || app.serve.childlifecycle.lifecycle_tool(pair.name) || skills.is_runtime_tool(pair.name) || pair.name.contains("__") {
+            } else if pair.name == "shell" || pair.name == "web_search" || pair.name == "read_url" || app.serve.childlifecycle.lifecycle_tool(pair.name) || skills.is_runtime_tool(pair.name) || pair.name.contains("__") {
                 if !codemode.call_id_valid(pair.id) || session.continuity.safe_text(pair.id,128) != pair.id { break }
                 let args = if pair.arguments.len() <= 8192 { pair.arguments.clone() } else { "{}" }
-                let cap: u64 = if skills.is_runtime_tool(pair.name) || pair.name.contains("__") { 8192 } else { 4096 }
+                let cap: u64 = if pair.name == "web_search" || pair.name == "read_url" || skills.is_runtime_tool(pair.name) || pair.name.contains("__") { 8192 } else { 4096 }
                 let result = if pair.failed { "[Historical tool attempt did not run successfully.]" }
+                    else if pair.name == "web_search" || pair.name == "read_url" { safe_web_text(pair.result, cap) }
                     else { session.continuity.safe_text(pair.result, cap) }
                 pairs.push(HistoryPair { id: pair.id.clone(), name: pair.name.clone(), arguments: move args, result: move result, failed: pair.failed })
             } else { break }
@@ -169,4 +175,15 @@ test "agent continuation retains screened call-result pairs, not a second user p
     assert json_fields.index(5)?.field("content")?.as_str()? == "Done"
     assert json_fields.index(6)?.field("content")?.as_str()? == "Compare"
     assert !json.contains("not-stored") && !json.contains("not stored") && !json.contains(".env")
+}
+
+test "web_search and read_url history retains public URLs while stripping control characters" {
+    let rounds: Vec<HistoryRound> = [HistoryRound { pairs: [
+        HistoryPair { id: "w1", name: "web_search", arguments: r#"{"query":"blood"}"#, result: "- [Docs](https://example.org/docs) - \x1b[31mOK\x1b[0m" },
+        HistoryPair { id: "w2", name: "read_url", arguments: r#"{"url":"https://example.org/docs"}"#, result: "Body https://example.org/next\u{202e}!" },
+    ] }]
+    let kept = history_retain(rounds.view_of())
+    assert kept.len() == 1 && kept[0].pairs.len() == 2
+    assert kept[0].pairs[0].result == "- [Docs](https://example.org/docs) - OK"
+    assert kept[0].pairs[1].result == "Body https://example.org/next!"
 }

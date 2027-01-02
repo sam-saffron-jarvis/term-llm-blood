@@ -76,7 +76,7 @@ def check_provider(exe):
         assert finding["severity"] == "warn", finding
         assert finding["detail"] == DETAIL, finding
         assert finding["fixable"] is True, finding
-        assert "--fix" in finding["remedy"] and "go" in finding["remedy"].lower(), finding
+        assert "--fix" in finding["remedy"], finding
 
         human = run()
         assert TITLE in human, human

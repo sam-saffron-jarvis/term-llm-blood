@@ -21,6 +21,8 @@ pub struct Profile {
     wait: bool = false,
     policy: app.serve.childlifecycle.ProfilePolicy = app.serve.childlifecycle.ProfilePolicy {},
     skill_run: agents.profile.SkillRun = agents.profile.SkillRun {},
+    native_search: bool = false,
+    disabled_tools: Vec<str> = [],
 }
 
 // Reuse the installed CLI registry projection from the already parsed YAML
@@ -50,6 +52,7 @@ pub struct ServerAgents {
     pub approval_flag: str = "",
     pub read_dir: str = "",
     pub config_file: str = "",
+    pub web_opts: llm.engine.WebOptions = llm.engine.WebOptions {},
 }
 
 pub fn selectable_contains(names: [str], target: str) -> bool {
@@ -191,13 +194,42 @@ needs { agents.profile.Native, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.S
     profile_project_general(cfg, profile, provider_selector, project_dir)
 }
 
+pub fn profile_apply_search(mut p: Profile, web_opts: llm.engine.WebOptions, config_file: str) -> Result<(), str>
+needs { mcp.Native } {
+    let agent_search = p.run.search ?? false
+    if web_opts.no_search || (!web_opts.search && !agent_search) { return .Ok(()) }
+    let defaults = llm.engine.web_defaults(config_file, p.provider)?
+    let cap_base = if !p.cfg.base_url.is_empty() {
+        p.cfg.base_url.clone()
+    } else if p.provider == "chatgpt" {
+        "chatgpt://"
+    } else {
+        "native://"
+    }
+    let caps = llm.engine.web_capabilities(cap_base, p.cfg.provider_json, p.provider, p.model)
+    let web = llm.engine.web_tools(web_opts, agent_search, caps, defaults, p.disabled_tools.view_of())
+    for name in web.names.split(",") {
+        if name.is_empty() || tools.local_contains(p.names, name) { continue }
+        p.names = llm.engine.web_names(p.names, name)
+    }
+    p.native_search = web.native
+    .Ok(())
+}
+
+priv fn collect_disabled_tools(profile: agents.profile.AgentProfile) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in profile.disabled { out.push(name.clone()) }
+    for name in profile.pref_disabled { out.push(name.clone()) }
+    out
+}
+
 priv fn profile_project_general(cfg: cmd.CliConfig, source: agents.profile.AgentProfile, provider_selector: str, project_dir: str = "") -> Result<Profile,str>
 needs { agents.profile.Native, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Process } {
     let profile = source.clone()
     let choice = agents.ask_tools_for(profile)
     let (limited, _) = agents.limit_tools(profile, choice.names, false)
     let allowed_names = ""
-    let web_supported = "read_file,write_file,edit_file,glob,grep,shell,spawn_agent,wait_agent,continue_agent,cancel_agent,list_agents"
+    let web_supported = "read_file,write_file,edit_file,glob,grep,shell,web_search,read_url,spawn_agent,wait_agent,continue_agent,cancel_agent,list_agents"
     for name in limited.split(",") {
         if !tools.local_contains(web_supported,name) { continue }
         if !allowed_names.is_empty() { allowed_names.push(",") }
@@ -231,25 +263,28 @@ needs { agents.profile.Native, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.S
     }
     let skill_run = skills.setup(effective, .None, profile.skills, true, project_dir)?
     let system = app.serve.sessioninputs.finalize_skill_prompt(base_system, skill_run, project_dir)
+    let disabled_tools = collect_disabled_tools(profile)
     .Ok(Profile { key, root, system, names: allowed_names,
         provider, model, max_turns: effective.chat_max_turns, cfg: move effective,
-        run: profile.run.clone(), managed_children, skill_run: move skill_run })
+        run: profile.run.clone(), managed_children, skill_run: move skill_run, disabled_tools: move disabled_tools })
 }
 
 priv fn profile_project(cfg: cmd.CliConfig, source: agents.profile.AgentProfile, provider_selector: str, project_dir: str = "") -> Result<Profile,str>
 needs { agents.profile.Native, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Process } {
-let profile = source.clone()
+    let profile = source.clone()
     let _ = agents.profile.eligible(profile)?
     // Project the profile's tool list via the shared ask tool resolver and user preferences.
     let choice = agents.ask_tools_for(profile)
     let (limited, _) = agents.limit_tools(profile, choice.names, false)
     let allowed_names = ""
     for name in limited.split(",") {
-        if !tools.local_contains("read_file,write_file,edit_file,glob,grep,shell",name) { continue }
+        if !tools.local_contains("read_file,write_file,edit_file,glob,grep,shell,web_search,read_url",name) { continue }
         if !allowed_names.is_empty() { allowed_names.push(",") }
         allowed_names.push(name)
     }
-    if allowed_names.is_empty() && profile.run.mcp.is_empty() { return .Err("serve web agent has no permitted tools") }
+    if allowed_names.is_empty() && profile.run.mcp.is_empty() && !(profile.run.search ?? false) {
+        return .Err("serve web agent has no permitted tools")
+    }
 
     // Keep CLI chat precedence: an explicit provider replaces the entire
     // profile route; an omitted one allows the installed profile defaults.
@@ -280,9 +315,10 @@ let profile = source.clone()
     }
     let skill_run = skills.setup(effective, .None, profile.skills, true, project_dir)?
     let system = app.serve.sessioninputs.finalize_skill_prompt(base_system, skill_run, project_dir)
+    let disabled_tools = collect_disabled_tools(profile)
     .Ok(Profile { key: profile.key.clone(), root: profile.chat_root.clone(), system, names: allowed_names,
         provider, model, max_turns: effective.chat_max_turns, cfg: move effective, run: profile.run.clone(),
-        skill_run: move skill_run })
+        skill_run: move skill_run, disabled_tools: move disabled_tools })
 }
 
 // The unmodified Web frontend omits the selector for a pinned launch. An

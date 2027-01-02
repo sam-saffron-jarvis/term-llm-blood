@@ -799,7 +799,9 @@ instructions. A main-context invocation adds instructions only to its turn, with
 registry source label rather than the physical path on the wire.
 
 Blood does not yet run Go's isolated skills or accept skill-declared MCP, custom
-tools, model/agent overrides, or allowed-tools restrictions. Such manifests continue
+tools, or model/agent overrides; `allowed-tools` restrictions are enforced for
+`serve web` `/v1/sessions/<id>/skills/invoke` and continue to fail closed in CLI
+`ask`/`chat`. Unsupported manifests continue
 to fail closed; `/skills active` reports no isolated runs and `/skills cancel ID`
 cannot cancel unrelated agents. Skill Code Mode modules retain their existing
 admission rules; pasted or deferred invocations cannot authorize module admission.
