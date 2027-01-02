@@ -7,6 +7,7 @@ pub struct Options {
     base: str = "/ui",
     title: str = "",
     sidebar_sessions: str = "all",
+    files_dir: str = "",
     provider: str = "",
     token: str = "",
     auth: str = "bearer",
@@ -19,7 +20,7 @@ pub struct Options {
 @derive(std.Json)
 priv struct Config { file: str, web: bool, jobs: bool, api: bool, base: str, token: str, title: str, yes: str, no: str, approvals: bool = false, uploads: bool = false, upload_owner: str = "", }
 @derive(std.Json)
-pub struct Request { method: str, path: str, query: str, sid: str, request_key: str, body: str, handle: u64 = 0, selected_owner: str = "", content_type: str = "", }
+pub struct Request { method: str, path: str, query: str, sid: str, request_key: str, body: str, handle: u64 = 0, selected_owner: str = "", content_type: str = "", range: str = "", cookie: str = "", api_key: str = "", auth_ok: bool = false, head: bool = false, }
 
 @derive(std.Json)
 priv struct QueuedJobServiceStart { file: str, parent: str, workspace: str, endpoint: str }
@@ -28,20 +29,22 @@ pub fn send(status: u64, body: str) needs { image.Native } {
     let _ = image.Native.web_reply(status,std.bytes.of_str(body))
 }
 
-priv fn config_serve_string(snapshot: Option<str>, section: str, key: str) -> str needs { agents.profile.Native } {
-    let .Some(text) = snapshot else { return "" }
-    let json = match agents.profile.bundle_yaml("config", text) {
-        .Ok(v) => v,
-        .Err(_) => return "",
-    }
-    try {
-        let .Some(sec) = std.json.Cursor.new(json).opt_field(section)? else { return "" }
-        sec.str_or(key, "")?
-    } catch { _ => "" }
+pub fn send_allow(allow: str, body: str) needs { image.Native } {
+    send_raw(405, [("Allow", allow.clone())], std.bytes.of_str(body))
 }
 
-pub fn send_allow(allow: str, body: str) needs { image.Native } {
-    let _ = image.Native.web_reply(1405, std.bytes.of_str("$allow\n$body"))
+// One string setting from the owner's config. The "config" reader keeps only the
+// sections agents need, so read the whole document here. A file this reader
+// cannot parse is an error only if it mentions the setting: never ignore one.
+priv fn config_string(snapshot: Option<str>, section: str, key: str) -> Result<str, str> needs { agents.profile.Native } {
+    let .Some(text) = snapshot else { return .Ok("") }
+    if !text.contains(key) { return .Ok("") }
+    let invalid = "invalid $section.$key in config"
+    let .Ok(json) = agents.profile.bundle_yaml("agent", text) else { return .Err(invalid) }
+    try {
+        let .Some(settings) = std.json.Cursor.new(json).opt_field(section)? else { return .Ok("") }
+        .Ok(settings.str_or(key, "")?)
+    } catch { _ => .Err(invalid) }
 }
 
 // `providers.NAME.display_name`: the web UI shows it instead of the key.
@@ -49,7 +52,15 @@ pub fn display_name(cfg: cmd.CliConfig, name: str) -> str {
     try { std.json.Cursor.new(cfg.provider_json).field(name)?.str_or("display_name","")? } catch { _ => "" }
 }
 
-priv fn dispatch(req: Request, name: str, model: str, cfg: cmd.CliConfig, path: str, profile: Option<app.serve.webagents.Profile>, jobs: bool, mut runs: app.serve.sessions.Runs) needs { classify.transport.Native, agents.profile.Native, mcp.Native, config.Yaml, image.Native, render.markdown.Parser, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc } {
+priv fn dispatch(req: Request, name: str, model: str, cfg: cmd.CliConfig, path: str, profile: Option<app.serve.webagents.Profile>, jobs: bool, files_dir: str, token: str, mut runs: app.serve.sessions.Runs) needs { classify.transport.Native, agents.profile.Native, mcp.Native, config.Yaml, image.Native, render.markdown.Parser, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Fs, std.os.Libc } {
+    if req.path.starts_with("/files/") {
+        handle_files(req, files_dir, token)
+        return
+    }
+    if req.path.starts_with("/images/") || req.path.starts_with("/media/") {
+        send(404, app.serve.sessions.openai_error("not_found_error", "Not found"))
+        return
+    }
     if req.path.starts_with("/v2/") {
         if req.method == "PUT" { send(405,"{\"error\":{\"message\":\"Method not allowed\"}}"); return }
         if jobs && profile.is_none() { app.serve.jobs.dispatch(req) }
@@ -223,18 +234,24 @@ pub fn web_main(args: [str], path: str) -> u8 needs { classify.transport.Native,
             .Err(e) => return cmd.cli_error(e),
         }
     } else { ("", "") }
+    let sidebar_sessions = match app.serve.sessions.parse_sidebar_categories(opts.sidebar_sessions, true) {
+        .Ok(v) => move v,
+        .Err(e) => return cmd.cli_error(e),
+    }
+    let files_dir = if !opts.files_dir.is_empty() { opts.files_dir.clone() } else {
+        match config_string(snapshot, "serve", "files_dir") {
+            .Ok(value) => move value,
+            .Err(e) => return cmd.cli_error(e),
+        }
+    }
     let approval_default = if profile is .Some(p) { p.approval_default.clone() } else if !opts.approval.is_empty() { opts.approval.clone() } else { "auto" }
     let approval_effective = if profile is .Some(p) {
         if p.guard.yolo { "yolo" } else if guardian.reviewing(p.guard) { "auto" } else { "prompt" }
     } else if approval_default == "yolo" { "yolo" } else { "prompt" }
     let guardian_available = if profile is .Some(p) { guardian.reviewing(p.guard) } else { false }
-    let sidebar_sessions = match app.serve.sessions.parse_sidebar_categories(opts.sidebar_sessions, true) {
-        .Ok(v) => move v,
-        .Err(e) => return cmd.cli_error(e),
-    }
     let title = if !opts.web { "" } else if opts.title.is_empty() { "Chat" } else { web_html(opts.title) }
     let settings = Config {
-        file: file.clone(), web: opts.web, jobs: opts.jobs, api, base: opts.base.clone(), title, token, approvals: profile.is_some(),
+        file: file.clone(), web: opts.web, jobs: opts.jobs, api, base: opts.base.clone(), title, token: token.clone(), approvals: profile.is_some(),
         uploads: profile.is_some(), upload_owner: if profile is .Some(p) { p.key.clone() } else { "" },
         yes: if opts.web { agent_bootstrap(opts.base,opts.title,true,opts.agent,profile.is_some(),approval_default,sidebar_sessions.view_of()) } else { "" },
         no: if opts.web { agent_bootstrap(opts.base,opts.title,false,opts.agent,profile.is_some(),approval_default,sidebar_sessions.view_of()) } else { "" },
@@ -257,8 +274,12 @@ pub fn web_main(args: [str], path: str) -> u8 needs { classify.transport.Native,
     }
     let buf = std.bytes.Bytes.zeroed(1048576)
     let serial: u64 = 0
+    let configured_timeout = match config_string(snapshot, "serve", "response_timeout") {
+        .Ok(value) => move value,
+        .Err(e) => return cmd.cli_error(e),
+    }
     let response_timeout_ns = match resolve_response_timeout(
-        opts.response_timeout_set, opts.response_timeout, config_serve_string(snapshot, "serve", "response_timeout"),
+        opts.response_timeout_set, opts.response_timeout, configured_timeout,
     ) {
         .Ok(value) => value,
         .Err(e) => return cmd.cli_error(e),
@@ -295,7 +316,7 @@ pub fn web_main(args: [str], path: str) -> u8 needs { classify.transport.Native,
             }
         }
         if opts.web || (opts.jobs && req.path.starts_with("/v2/")) {
-            dispatch(req,name,model,cfg,path,profile,opts.jobs,mut runs)
+            dispatch(req,name,model,cfg,path,profile,opts.jobs,files_dir,token,mut runs)
         } else {
             send(404,"{\"error\":{\"message\":\"Not found\"}}")
         }
