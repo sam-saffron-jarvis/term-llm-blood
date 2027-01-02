@@ -10,6 +10,37 @@ priv fn without_children(names: str) -> str {
     out
 }
 
+/// Rebuilds the deferred MCP tool discovery planner from `s.mcp` / `s.mcp_catalogue`,
+/// preserving any already-activated dynamic tools across `/mcp start|stop|restart`
+/// and reloading `extra_reload` tools from a resumed session.
+pub fn sync_discovery(mut s: State, extra_reload: [str] = []) {
+    let keep: Vec<str> = []
+    for name in extra_reload { keep.push(name.clone()) }
+    if s.discovery is .Some(old) {
+        for name in tooldiscovery.dynamic_loaded_names(old) {
+            keep.push(name.clone())
+        }
+    }
+    if s.mcp.is_empty() {
+        s.discovery = .None
+        return
+    }
+    match tooldiscovery.parse_mcp_catalogue(s.mcp_catalogue, s.mcp) {
+        .Ok(catalog) => match tooldiscovery.new_planner(s.discovery_cfg, catalog) {
+            .Ok(planner) => {
+                if planner.deferred_active {
+                    tooldiscovery.reload_tools(mut planner, keep.view_of())
+                    s.discovery = .Some(move planner)
+                } else {
+                    s.discovery = .None
+                }
+            },
+            .Err(_) => s.discovery = .None,
+        },
+        .Err(_) => s.discovery = .None,
+    }
+}
+
 pub fn run_chat(args: [str], cfg: cmd.CliConfig, path: str, session_db: str = "", resume: Option<str> = .None) -> u8
 needs { app.memory.SqlNative, classify.transport.Native, config.Yaml, agents.profile.Native, image.Native, mcp.Native, mcp.CatalogNative, codemode.Native, render.markdown.Parser, session.Native, swarm.Native, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Tty, std.sys.Signals, std.os.Libc } {
     let opts = match chat_args(args) {
@@ -513,6 +544,10 @@ needs { app.memory.SqlNative, classify.transport.Native, config.Yaml, agents.pro
         }
     }
     s.guard_path = config.config_path(path)
+    s.discovery_cfg = match tooldiscovery.load_config(path) {
+        .Ok(c) => c,
+        .Err(e) => return cmd.cli_error("failed to load config: $e"),
+    }
     s.guard = match guardian.setup("chat",opts.approval_cli,s.local_names,resume.is_some(),s.guard_path) {
         .Ok(v) => v,
         .Err(e) => return cmd.cli_error(e),
@@ -523,7 +558,13 @@ needs { app.memory.SqlNative, classify.transport.Native, config.Yaml, agents.pro
     }
     if s.guard.yolo || workspace_none { s.local_names = tools.workspace_tool_names(s.local_names, false) }
     if s.guard.warning { s.notice = "warning: Guardian unavailable; using prompt mode (check policy and provider)" }
-    if mcp.start(mut s,opts,path) is .Err(err) { return cmd.cli_error(err) }
+    if mcp.start_with_best_effort(mut s, opts, path, []) is .Err(err) { return cmd.cli_error(err) }
+    let prev_loaded: Vec<str> = if !s.session_id.is_empty() && !s.session_db.is_empty() {
+        if session.session_path(s.session_db) is .Ok(db_path) {
+            tooldiscovery.load_session_tools(db_path, s.session_id)
+        } else { [] }
+    } else { [] }
+    sync_discovery(mut s, prev_loaded.view_of())
     if s.continuity_state.restored {
         let notice = "Operational continuity restored; retained context is sent with new requests, not executed. No tool approvals were restored."
         std.sys.Stdio.eprintln("term-llm: $notice")
