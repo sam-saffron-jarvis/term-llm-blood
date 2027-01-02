@@ -25,7 +25,7 @@ sessions:
   enabled: true
 ```
 
-The embedded pages are the same as Go's, but this server does not implement everything they can show. Not available yet: **Settings → Providers** (`/admin/providers`) and signing in to providers from the browser, projects, and the web shell. A provider's `display_name` is used in the model picker, as in Go.
+The embedded pages are the same as Go's, but this server does not implement everything they can show. Not available yet: **Settings → Providers** (`/admin/providers`) and signing in to providers from the browser, chatting in projects, and the web shell. Projects can be registered, ordered, and browsed through `/v1/projects`, `/v1/projects/order`, and `/v1/project-directories` (with `--projects` or `serve.projects.enabled: true`), but response turns do not honor projects yet, so `/v1/capabilities` keeps `projects.enabled` set to `false` to avoid breaking browser chat. A provider's `display_name` is used in the model picker, as in Go.
 
 ### Work in a folder with an installed agent
 

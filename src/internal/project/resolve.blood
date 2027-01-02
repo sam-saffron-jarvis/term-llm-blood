@@ -1,0 +1,153 @@
+namespace project
+
+// Canonical project directory resolution and workspace matching.
+// Go: internal/project/resolve.go, internal/project/match.go.
+
+pub struct Resolved {
+    pub canonical_dir: str = "",
+    pub default_name: str = "",
+    pub git: bool = false,
+}
+
+pub fn contains_control(path: str) -> bool {
+    for ch in path.chars() {
+        if ch < 0x20 || ch == 0x7f || (ch >= 0x80 && ch <= 0x9f) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn canonical_storage_path(path: str) -> str {
+    std.path.normalize(path)
+}
+
+pub fn same_identity(actual: str, stored: str) -> bool {
+    std.path.normalize(actual) == std.path.normalize(stored)
+}
+
+pub fn within_dir(path: str, dir: str) -> bool {
+    let p = std.path.normalize(path)
+    let d = std.path.normalize(dir)
+    if p == d { return true }
+    if d == "/" { return p.starts_with("/") }
+    p.starts_with("$d/")
+}
+
+priv fn basename(path: str) -> str {
+    let clean = std.path.normalize(path)
+    if clean == "/" { return "/" }
+    let parts = clean.split("/")
+    if parts.is_empty() { return clean }
+    parts[parts.len() - 1].clone()
+}
+
+priv fn is_fs_root(path: str) -> bool {
+    let clean = std.path.normalize(path)
+    let parent = std.path.parent(clean) ?? clean.clone()
+    parent == clean
+}
+
+// Resolve validates path and reduces Git checkouts and linked worktrees to the
+// canonical main repository root. Non-Git directories retain their exact path.
+pub fn resolve(path: str) -> Result<Resolved, str>
+needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process } {
+    let trimmed = path.trim()
+    if trimmed.is_empty() { return .Err("path is required") }
+    if contains_control(trimmed) { return .Err("path contains control characters") }
+    if trimmed.starts_with("~") || trimmed.contains("$") {
+        return .Err("path must not use shell expansion")
+    }
+    if !trimmed.starts_with("/") { return .Err("path must be absolute") }
+    let clean = std.path.normalize(trimmed)
+    let resolved = std.sys.Fs.resolve(clean) catch {
+        std.sys.IoError { kind, .. } => return .Err("resolve path: ${kind}"),
+    }
+    resolved = std.path.normalize(resolved)
+    if is_fs_root(resolved) {
+        return .Err("filesystem root cannot be registered; use --no-projects for container-wide mode")
+    }
+    let st = std.sys.Fs.stat(resolved) catch {
+        std.sys.IoError { kind, .. } => return .Err("inspect path: ${kind}"),
+    }
+    if st.kind != .Dir { return .Err("path is not a directory") }
+    let _ = std.sys.Fs.list(resolved) catch {
+        std.sys.IoError { kind, .. } => return .Err("open directory: ${kind}"),
+    }
+    let is_git = worktree.is_git_repo(resolved)
+    if is_git {
+        let main = match worktree.main_root(resolved) {
+            .Ok(v) => move v,
+            .Err(e) => return .Err("resolve main repository: $e"),
+        }
+        let canon = std.sys.Fs.resolve(main) catch {
+            std.sys.IoError { kind, .. } => return .Err("canonicalize main repository: ${kind}"),
+        }
+        resolved = std.path.normalize(canon)
+        if is_fs_root(resolved) {
+            return .Err("filesystem root cannot be registered; use --no-projects for container-wide mode")
+        }
+    }
+    let default_name = basename(resolved)
+    .Ok(Resolved {
+        canonical_dir: canonical_storage_path(resolved),
+        default_name,
+        git: is_git,
+    })
+}
+
+priv fn canonical_boundary(path: str) -> Result<str, str> needs { std.sys.Fs, std.sys.FsSys } {
+    let abs = worktree.absolute(path)
+    let resolved = std.sys.Fs.resolve(abs) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .Ok(std.path.normalize(abs)) }
+            return .Err("resolve boundary failed")
+        },
+    }
+    .Ok(std.path.normalize(resolved))
+}
+
+pub fn same_path(a: str, b: str) -> bool needs { std.sys.Fs, std.sys.FsSys } {
+    let ta = a.trim()
+    let tb = b.trim()
+    if ta.is_empty() || tb.is_empty() { return ta.is_empty() && tb.is_empty() }
+    if (canonical_boundary(ta) is .Ok(aa)) && (canonical_boundary(tb) is .Ok(bb)) {
+        return aa == bb
+    }
+    std.path.normalize(ta) == std.path.normalize(tb)
+}
+
+// MatchesWorkspace reports whether a session execution snapshot belongs to proj.
+pub fn matches_workspace(cwd: str, worktree_dir: str, proj: Resolved) -> bool
+needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process } {
+    let tc = cwd.trim()
+    let tw = worktree_dir.trim()
+    if proj.git {
+        if !tw.is_empty() {
+            if tc.is_empty() || !same_path(tc, tw) { return false }
+            let .Ok(wt) = worktree.get(tw, false) else { return false }
+            if !same_path(wt.repo_root, proj.canonical_dir) { return false }
+            let .Ok(mroot_raw) = worktree.managed_root(proj.canonical_dir) else { return false }
+            let .Ok(wt_dir) = canonical_boundary(wt.dir) else { return false }
+            let .Ok(mroot) = canonical_boundary(mroot_raw) else { return false }
+            if wt_dir == mroot || !within_dir(wt_dir, mroot) { return false }
+            let .Ok(root) = worktree.main_root(wt_dir) else { return false }
+            return same_path(root, proj.canonical_dir)
+        }
+        if tc.is_empty() || !worktree.is_git_repo(tc) { return false }
+        let .Ok(root) = worktree.main_root(tc) else { return false }
+        return same_path(root, proj.canonical_dir)
+    }
+    if !tw.is_empty() || tc.is_empty() { return false }
+    let resolved = std.sys.Fs.resolve(tc) catch { _ => return false }
+    same_path(resolved, proj.canonical_dir)
+}
+
+test "project path helpers validate control chars and directory boundaries" {
+    assert contains_control("/tmp/a\nb")
+    assert !contains_control("/tmp/clean-dir")
+    assert within_dir("/a/b/c", "/a/b")
+    assert within_dir("/a/b", "/a/b")
+    assert !within_dir("/a/bc", "/a/b")
+    assert within_dir("/a", "/")
+}

@@ -15,6 +15,8 @@ pub struct Options {
     agent: str = "", approval: str = "", read_dir: str = "",
     default_agent: str = "",
     default_agent_set: bool = false,
+    projects: bool = false,
+    projects_set: bool = false,
     no_projects: bool = false,
     response_timeout: str = "",
     response_timeout_set: bool = false,
@@ -50,12 +52,25 @@ priv fn config_string(snapshot: Option<str>, section: str, key: str) -> Result<s
     } catch { _ => .Err(invalid) }
 }
 
+priv fn config_serve_projects_enabled(snapshot: Option<str>) -> Result<bool, str> needs { agents.profile.Native } {
+    let .Some(text) = snapshot else { return .Ok(false) }
+    if !text.contains("projects") { return .Ok(false) }
+    let invalid = "invalid serve.projects.enabled in config"
+    let .Ok(json) = agents.profile.bundle_yaml("agent", text) else { return .Err(invalid) }
+    try {
+        let .Some(serve_obj) = std.json.Cursor.new(json).opt_field("serve")? else { return .Ok(false) }
+        let .Some(proj_obj) = serve_obj.opt_field("projects")? else { return .Ok(false) }
+        let .Some(en) = proj_obj.opt_field("enabled")? else { return .Ok(false) }
+        .Ok(en.as_bool()?)
+    } catch { _ => .Err(invalid) }
+}
+
 // `providers.NAME.display_name`: the web UI shows it instead of the key.
 pub fn display_name(cfg: cmd.CliConfig, name: str) -> str {
     try { std.json.Cursor.new(cfg.provider_json).field(name)?.str_or("display_name","")? } catch { _ => "" }
 }
 
-priv fn dispatch(req: Request, name: str, model: str, cfg: cmd.CliConfig, path: str, agents_state: app.serve.webagents.ServerAgents, jobs: bool, files_dir: str, web_push: WebPushConfig, startup_git_root: Result<str, str>, token: str, mut runs: app.serve.sessions.Runs) needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, mcp.Native, session.Native, config.Yaml, image.Native, render.markdown.Parser, std.sys.Threads, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Process, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc } {
+priv fn dispatch(req: Request, name: str, model: str, cfg: cmd.CliConfig, path: str, agents_state: app.serve.webagents.ServerAgents, jobs: bool, files_dir: str, web_push: WebPushConfig, startup_dir: str, startup_git_root: Result<str, str>, projects_enabled: bool, token: str, mut runs: app.serve.sessions.Runs) needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, mcp.Native, session.Native, config.Yaml, image.Native, render.markdown.Parser, std.sys.Threads, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Process, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc } {
     if req.path.starts_with("/files/") {
         handle_files(req, files_dir, token)
         return
@@ -98,6 +113,22 @@ priv fn dispatch(req: Request, name: str, model: str, cfg: cmd.CliConfig, path: 
     }
     if req.path == "/v1/worktrees/diff" {
         handle_worktree_diff(req, startup_git_root)
+        return
+    }
+    if req.path == "/v1/project-directories" {
+        handle_project_directories(req, projects_enabled, cfg.sessions_enabled, startup_dir)
+        return
+    }
+    if req.path == "/v1/projects" {
+        handle_projects(req, projects_enabled, cfg.sessions_enabled)
+        return
+    }
+    if req.path == "/v1/projects/order" {
+        handle_projects_order(req, projects_enabled, cfg.sessions_enabled)
+        return
+    }
+    if req.path.starts_with("/v1/projects/") {
+        handle_project_by_id(req, projects_enabled, cfg.sessions_enabled)
         return
     }
     if req.path == "/v1/attention" {
@@ -356,6 +387,17 @@ pub fn web_main(args: [str], path: str) -> u8 needs { app.memory.SqlNative, clas
         no: if opts.web { agent_bootstrap(opts.base,opts.title,false,opts.agent,profile.is_some(),approval_default,sidebar_sessions.view_of(),selectable.view_of(),default_agent,actions_json,boot_vapid) } else { "" },
     }
     let raw = std.json.encode(settings)
+    let config_projects = match config_serve_projects_enabled(snapshot) {
+        .Ok(value) => value,
+        .Err(e) => return cmd.cli_error(e),
+    }
+    let (projects_requested, projects_strict) = resolve_serve_projects_requested(
+        opts.projects_set, opts.projects, opts.no_projects, config_projects, opts.web,
+    )
+    if projects_requested && projects_strict && !cfg.sessions_enabled {
+        return cmd.cli_error("--projects requires a writable SQLite session store with project support")
+    }
+    let startup_dir = std.sys.cwd() ?? ""
     if image.Native.web_open(std.bytes.of_str(raw), opts.port) != 1 { return cmd.cli_error("cannot start local web listener") }
     if opts.jobs {
         let init = std.bytes.Bytes.zeroed(1)
@@ -365,6 +407,12 @@ pub fn web_main(args: [str], path: str) -> u8 needs { app.memory.SqlNative, clas
     if opts.web {
         let _ = app.serve.sessions.ensure_store_instance_id()
         app.serve.sessions.recover_expired_response_runs()
+    }
+    let (projects_enabled, _) = match initialize_serve_projects(
+        startup_dir, cfg.sessions_enabled, projects_requested, projects_strict,
+    ) {
+        .Ok(v) => v,
+        .Err(e) => return cmd.cli_error(e),
     }
     if profile is .Some(pinned) && !service_endpoint.is_empty() {
         // This runtime-only mode does not set WebConfig.jobs and does not
@@ -467,7 +515,7 @@ pub fn web_main(args: [str], path: str) -> u8 needs { app.memory.SqlNative, clas
             }
         }
         if opts.web || (opts.jobs && req.path.starts_with("/v2/")) {
-            dispatch(req,name,model,cfg,path,agents_state,opts.jobs,files_dir,web_push,startup_git_root,token,mut runs)
+            dispatch(req,name,model,cfg,path,agents_state,opts.jobs,files_dir,web_push,startup_dir,startup_git_root,projects_enabled,token,mut runs)
         } else {
             send(404,"{\"error\":{\"message\":\"Not found\"}}")
         }

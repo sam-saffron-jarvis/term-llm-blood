@@ -1,0 +1,195 @@
+namespace app.serve
+
+// PATCH /v1/projects/order — atomic explicit sidebar ordering of projects.
+// Go: internal/app/serve/serve_project_order.go, internal/session/project_order.go, explicit_order.go.
+
+priv const MAX_PROJECT_ORDER_IDS: u64 = 1000
+
+priv struct RankedProjectRow {
+    id: str,
+    rank: i64,
+}
+
+priv fn decode_project_order_ids(body: str) -> Result<Vec<str>, str> {
+    if body.len() > MAX_PROJECT_REQUEST_BYTES { return .Err("request body too large") }
+    let trimmed = body.trim()
+    if trimmed.is_empty() { return .Err("EOF") }
+    let ids: Vec<str> = []
+    try {
+        let docs = std.json.Cursor.new(trimmed)
+        let .Some(root) = docs.next_doc()? else { return .Err("EOF") }
+        if !docs.at_end() { return .Err("request body must contain one JSON object") }
+        if root.kind()? != .Object { return .Err("request body must be a JSON object") }
+        while (root.next_field()?) is .Some(field) {
+            let key = field.key_str()?
+            let val = field.value
+            if key != "project_ids" {
+                return .Err("json: unknown field ${std.json.encode(key)}")
+            }
+            if val.kind()? == .Null { continue }
+            if val.kind()? != .Array { return .Err("project_ids must be an array") }
+            while (val.next_elem()?) is .Some(elem) {
+                ids.push(elem.as_str()?)
+            }
+        }
+        .Ok(move ids)
+    } catch {
+        _ => .Err("invalid JSON")
+    }
+}
+
+priv fn normalize_project_order_ids(raw: [str]) -> Result<Vec<str>, str> {
+    if raw.is_empty() {
+        return .Err("session: invalid project order: no projects listed")
+    }
+    if raw.len() > MAX_PROJECT_ORDER_IDS {
+        return .Err("session: invalid project order: at most $MAX_PROJECT_ORDER_IDS projects may be ordered at once")
+    }
+    let out: Vec<str> = []
+    for item in raw {
+        let id = item.trim()
+        if id.is_empty() {
+            return .Err("session: invalid project order: project id is empty")
+        }
+        for existing in out {
+            if existing == id {
+                return .Err("session: invalid project order: project $id is listed more than once")
+            }
+        }
+        out.push(id)
+    }
+    .Ok(move out)
+}
+
+priv fn permute_project_order(current: [RankedProjectRow], ids: [str]) -> Vec<str> {
+    let next: Vec<str> = []
+    for row in current { next.push(row.id.clone()) }
+    let slots: Vec<u64> = []
+    for id in ids {
+        for i in 0..current.len() {
+            if current[i].id == id {
+                slots.push(i)
+                break
+            }
+        }
+    }
+    slots.sort_by { a, b =>
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    for i in 0..ids.len() {
+        if i < slots.len() {
+            next[slots[i]] = ids[i].clone()
+        }
+    }
+    next
+}
+
+pub fn handle_projects_order(req: Request, projects_enabled: bool, sessions_enabled: bool)
+needs { image.Native } {
+    if !projects_enabled {
+        write_project_error(404, "projects_disabled", "project mode is disabled")
+        return
+    }
+    if req.method != "PATCH" {
+        write_project_allow("PATCH")
+        return
+    }
+    if !app.serve.sessions.is_json_content_type(req.content_type) {
+        write_project_error(415, "invalid_project_order", "Content-Type must be application/json")
+        return
+    }
+    if !sessions_enabled {
+        write_project_error(503, "projects_unavailable", "project storage is unavailable")
+        return
+    }
+    let raw_ids = match decode_project_order_ids(req.body) {
+        .Ok(v) => move v,
+        .Err(msg) => {
+            write_project_error(400, "invalid_project_order", "invalid project order request: $msg")
+            return
+        },
+    }
+    let ids = match normalize_project_order_ids(raw_ids.view_of()) {
+        .Ok(v) => move v,
+        .Err(msg) => {
+            write_project_error(400, "invalid_project_order", msg)
+            return
+        },
+    }
+    let load_sql = "SELECT id, COALESCE(sort_order, 0) AS sort_order FROM main.projects ORDER BY COALESCE(sort_order, $UNRANKED_PROJECT_KEY) ASC, db_timestamp(last_used_at) DESC, LOWER(name), id"
+    let batch = match app.serve.sessions.sql_exec(false, [app.serve.sessions.SqlStmt { sql: load_sql }]) {
+        .Ok(b) => move b,
+        .Err(_) => {
+            write_project_error(500, "projects_unavailable", "failed to save the project order")
+            return
+        },
+    }
+    let current: Vec<RankedProjectRow> = []
+    if !batch.results.is_empty() {
+        try {
+            let arr = std.json.Cursor.new(batch.results[0].rows_json)
+            while (arr.next_elem()?) is .Some(row) {
+                let r = app.serve.sessions.sql_row_i64(row, "sort_order")
+                current.push(RankedProjectRow {
+                    id: app.serve.sessions.sql_row_str(row, "id"),
+                    rank: if r > 0 { r } else { 0 },
+                })
+            }
+        } catch {
+            _ => {
+                write_project_error(500, "projects_unavailable", "failed to save the project order")
+                return
+            },
+        }
+    }
+    for id in ids {
+        let found = false
+        for row in current {
+            if row.id == id { found = true; break }
+        }
+        if !found {
+            write_project_error(404, "project_not_found", "a listed project was not found; refresh and try again")
+            return
+        }
+    }
+    let next = permute_project_order(current.view_of(), ids.view_of())
+    let stmts: Vec<app.serve.sessions.SqlStmt> = []
+    for i in 0..next.len() {
+        let rank: i64 = (i + 1).to_i64()
+        let existing_rank: i64 = 0
+        for row in current {
+            if row.id == next[i] { existing_rank = row.rank; break }
+        }
+        if existing_rank != rank {
+            stmts.push(app.serve.sessions.SqlStmt {
+                sql: "UPDATE main.projects SET sort_order = ?1 WHERE id = ?2",
+                params_json: "[$rank, ${std.json.encode(next[i])}]",
+            })
+        }
+    }
+    if !stmts.is_empty() {
+        if app.serve.sessions.sql_exec(true, stmts.view_of()).is_err() {
+            write_project_error(500, "projects_unavailable", "failed to save the project order")
+            return
+        }
+    }
+    let out = "{\"projects\":["
+    for i in 0..next.len() {
+        if i > 0 { out.push(",") }
+        let rank = i + 1
+        out.push("{\"id\":${std.json.encode(next[i])},\"sort_order\":$rank}")
+    }
+    out.push("]}")
+    send(200, out)
+}
+
+test "permute_project_order preserves slots of unlisted projects" {
+    let cur: Vec<RankedProjectRow> = [
+        RankedProjectRow { id: "a", rank: 1 },
+        RankedProjectRow { id: "archived", rank: 2 },
+        RankedProjectRow { id: "b", rank: 3 },
+    ]
+    let next = permute_project_order(cur.view_of(), ["b", "a"])
+    assert next.len() == 3
+    assert next[0] == "b" && next[1] == "archived" && next[2] == "a"
+}
