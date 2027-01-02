@@ -1310,3 +1310,254 @@ json_t *db_web_push_presence(sqlite3 *db, json_t *arg) {
     }
     return json_pack("{s:b}", "ok", 1);
 }
+
+static int retire_invalid_push_candidates(sqlite3 *db, sqlite3_int64 now_ms) {
+    static const char sql[] =
+        "UPDATE main.completion_push_outbox SET status='dead',"
+        "last_error='expired, read, superseded or opted out',claim_owner='',claim_token='' "
+        "WHERE status='pending' AND turn_id!='' AND ("
+        "expires_at<=?1 OR NOT EXISTS(SELECT 1 FROM main.metadata WHERE key='store_instance_id' AND value=completion_push_outbox.store_instance_id) "
+        "OR NOT EXISTS(SELECT 1 FROM main.notification_turns t "
+        "  JOIN main.push_subscriptions s ON s.id=t.subscription_id "
+        "  JOIN main.session_attention a ON a.session_id=t.session_id "
+        "  WHERE t.turn_id=completion_push_outbox.turn_id AND t.state='settled' AND s.status='active' "
+        "    AND t.subscription_id=completion_push_outbox.subscription_id AND a.seen_through_seq<completion_push_outbox.attention_seq))";
+    sqlite3_stmt *s = NULL;
+    int ok = sqlite3_prepare_v2(db, sql, -1, &s, NULL) == SQLITE_OK &&
+             sqlite3_bind_int64(s, 1, now_ms) == SQLITE_OK &&
+             sqlite3_step(s) == SQLITE_DONE;
+    sqlite3_finalize(s);
+    return ok;
+}
+
+json_t *db_web_push_deliver(sqlite3 *db, int op, json_t *arg) {
+    if (op == 1) {
+        const char *owner = json_string_value(json_object_get(arg, "owner"));
+        const char *now_sql = json_string_value(json_object_get(arg, "now_sql"));
+        sqlite3_int64 now_ms = (sqlite3_int64)json_integer_value(json_object_get(arg, "now_ms"));
+        sqlite3_int64 lease_ms = (sqlite3_int64)json_integer_value(json_object_get(arg, "lease_ms"));
+        int limit = (int)json_integer_value(json_object_get(arg, "limit"));
+        if (!owner || !*owner || !now_sql || limit < 1 || limit > 100)
+            return NULL;
+        if (lease_ms <= 0 || lease_ms > 60000)
+            lease_ms = 30000;
+        if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK)
+            return NULL;
+        if (!retire_invalid_push_candidates(db, now_ms)) {
+            sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+            return NULL;
+        }
+        static const char sel_sql[] =
+            "SELECT id FROM main.completion_push_outbox o WHERE status='pending' AND turn_id!='' "
+            "AND next_attempt_at<=?1 AND claim_expires_at<=?2 "
+            "AND NOT EXISTS(SELECT 1 FROM main.notification_presence p "
+            "  WHERE p.window_id=o.window_id AND p.subscription_id=o.subscription_id AND p.active=1 AND p.expires_at>?2) "
+            "ORDER BY next_attempt_at,id LIMIT ?3";
+        sqlite3_stmt *sel = NULL;
+        sqlite3_int64 ids[100];
+        int nids = 0;
+        int ok = sqlite3_prepare_v2(db, sel_sql, -1, &sel, NULL) == SQLITE_OK &&
+                 sqlite3_bind_text(sel, 1, now_sql, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+                 sqlite3_bind_int64(sel, 2, now_ms) == SQLITE_OK &&
+                 sqlite3_bind_int(sel, 3, limit) == SQLITE_OK;
+        if (ok) {
+            int rc;
+            while ((rc = sqlite3_step(sel)) == SQLITE_ROW && nids < limit)
+                ids[nids++] = sqlite3_column_int64(sel, 0);
+            if (rc != SQLITE_DONE)
+                ok = 0;
+        }
+        sqlite3_finalize(sel);
+        if (!ok) {
+            sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+            return NULL;
+        }
+        json_t *items = json_array();
+        static const char upd_sql[] =
+            "UPDATE main.completion_push_outbox SET claim_owner=?1,claim_token=?2,claim_expires_at=?3 "
+            "WHERE id=?4 AND status='pending' AND claim_expires_at<=?5";
+        static const char read_sql[] =
+            "SELECT o.id,o.event_id,o.turn_id,o.response_id,o.subscription_id,o.window_id,o.document_id,"
+            "o.source,o.store_instance_id,o.session_id,o.attention_seq,o.run_epoch,o.outcome,"
+            "o.created_at,o.expires_at,o.attempt_count,o.claim_owner,o.claim_token,"
+            "COALESCE(p.endpoint,''),COALESCE(p.key_p256dh,''),COALESCE(p.key_auth,''),COALESCE(p.status,''),COALESCE(p.vapid_key_id,''),"
+            "COALESCE(NULLIF(TRIM(s.generated_short_title),''),NULLIF(TRIM(s.name),''),NULLIF(TRIM(s.summary),''),'') "
+            "FROM main.completion_push_outbox o "
+            "LEFT JOIN main.push_subscriptions p ON p.id=o.subscription_id "
+            "LEFT JOIN main.sessions s ON s.id=o.session_id WHERE o.id=?1";
+        for (int i = 0; ok && i < nids; i++) {
+            char tok[33];
+            random_hex_id(tok);
+            sqlite3_stmt *u = NULL;
+            ok = sqlite3_prepare_v2(db, upd_sql, -1, &u, NULL) == SQLITE_OK &&
+                 sqlite3_bind_text(u, 1, owner, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+                 sqlite3_bind_text(u, 2, tok, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+                 sqlite3_bind_int64(u, 3, now_ms + lease_ms) == SQLITE_OK &&
+                 sqlite3_bind_int64(u, 4, ids[i]) == SQLITE_OK &&
+                 sqlite3_bind_int64(u, 5, now_ms) == SQLITE_OK &&
+                 sqlite3_step(u) == SQLITE_DONE;
+            int ch = ok ? sqlite3_changes(db) : 0;
+            sqlite3_finalize(u);
+            if (!ok || ch != 1)
+                continue;
+            sqlite3_stmt *rs = NULL;
+            if (sqlite3_prepare_v2(db, read_sql, -1, &rs, NULL) == SQLITE_OK &&
+                sqlite3_bind_int64(rs, 1, ids[i]) == SQLITE_OK &&
+                sqlite3_step(rs) == SQLITE_ROW) {
+                json_t *row = json_pack(
+                    "{s:I,s:s,s:s,s:s,s:s,s:s,s:s,s:s,s:s,s:s,s:I,s:I,s:s,s:s,s:I,s:I,s:s,s:s,"
+                    "s:s,s:s,s:s,s:s,s:s,s:s}",
+                    "id", (json_int_t)sqlite3_column_int64(rs, 0),
+                    "event_id", web_column_text(rs, 1),
+                    "turn_id", web_column_text(rs, 2),
+                    "response_id", web_column_text(rs, 3),
+                    "subscription_id", web_column_text(rs, 4),
+                    "window_id", web_column_text(rs, 5),
+                    "document_id", web_column_text(rs, 6),
+                    "source", web_column_text(rs, 7),
+                    "store_instance_id", web_column_text(rs, 8),
+                    "session_id", web_column_text(rs, 9),
+                    "attention_seq", (json_int_t)sqlite3_column_int64(rs, 10),
+                    "run_epoch", (json_int_t)sqlite3_column_int64(rs, 11),
+                    "outcome", web_column_text(rs, 12),
+                    "created_at", web_column_text(rs, 13),
+                    "expires_at", (json_int_t)sqlite3_column_int64(rs, 14),
+                    "attempt_count", (json_int_t)sqlite3_column_int64(rs, 15),
+                    "claim_owner", web_column_text(rs, 16),
+                    "claim_token", web_column_text(rs, 17),
+                    "endpoint", web_column_text(rs, 18),
+                    "key_p256dh", web_column_text(rs, 19),
+                    "key_auth", web_column_text(rs, 20),
+                    "sub_status", web_column_text(rs, 21),
+                    "vapid_key_id", web_column_text(rs, 22),
+                    "chat_title", web_column_text(rs, 23));
+                if (row)
+                    json_array_append_new(items, row);
+            }
+            sqlite3_finalize(rs);
+        }
+        if (!ok || sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
+            sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+            json_decref(items);
+            return NULL;
+        }
+        return items;
+    }
+    if (op == 2) {
+        sqlite3_int64 id = (sqlite3_int64)json_integer_value(json_object_get(arg, "id"));
+        const char *owner = json_string_value(json_object_get(arg, "owner"));
+        const char *token = json_string_value(json_object_get(arg, "token"));
+        sqlite3_int64 now_ms = (sqlite3_int64)json_integer_value(json_object_get(arg, "now_ms"));
+        if (id <= 0 || !owner || !token || !*token)
+            return json_pack("{s:b}", "ready", 0);
+        if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK)
+            return NULL;
+        sqlite3_stmt *s = NULL;
+        int valid = sqlite3_prepare_v2(db,
+                        "UPDATE main.completion_push_outbox SET updated_at=updated_at "
+                        "WHERE id=?1 AND claim_owner=?2 AND claim_token=?3 AND claim_token!='' AND status='pending' AND claim_expires_at>?4",
+                        -1, &s, NULL) == SQLITE_OK &&
+                    sqlite3_bind_int64(s, 1, id) == SQLITE_OK &&
+                    sqlite3_bind_text(s, 2, owner, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+                    sqlite3_bind_text(s, 3, token, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+                    sqlite3_bind_int64(s, 4, now_ms) == SQLITE_OK &&
+                    sqlite3_step(s) == SQLITE_DONE && sqlite3_changes(db) == 1;
+        sqlite3_finalize(s);
+        if (!valid || !retire_invalid_push_candidates(db, now_ms)) {
+            sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+            return json_pack("{s:b}", "ready", 0);
+        }
+        int ready = 0;
+        s = NULL;
+        if (sqlite3_prepare_v2(db,
+                "SELECT status='pending' AND NOT EXISTS(SELECT 1 FROM main.notification_presence p "
+                "WHERE p.window_id=o.window_id AND p.subscription_id=o.subscription_id AND p.active=1 AND p.expires_at>?1) "
+                "FROM main.completion_push_outbox o WHERE id=?2", -1, &s, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(s, 1, now_ms);
+            sqlite3_bind_int64(s, 2, id);
+            if (sqlite3_step(s) == SQLITE_ROW)
+                ready = sqlite3_column_int(s, 0);
+            sqlite3_finalize(s);
+        }
+        if (!ready) {
+            s = NULL;
+            if (sqlite3_prepare_v2(db, "UPDATE main.completion_push_outbox SET claim_owner='',claim_token='',claim_expires_at=0 WHERE id=?1", -1, &s, NULL) == SQLITE_OK) {
+                sqlite3_bind_int64(s, 1, id);
+                sqlite3_step(s);
+                sqlite3_finalize(s);
+            }
+        }
+        if (sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
+            sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+            return NULL;
+        }
+        return json_pack("{s:b}", "ready", ready);
+    }
+    if (op == 3) {
+        sqlite3_int64 id = (sqlite3_int64)json_integer_value(json_object_get(arg, "id"));
+        const char *owner = json_string_value(json_object_get(arg, "owner"));
+        const char *token = json_string_value(json_object_get(arg, "token"));
+        const char *status = json_string_value(json_object_get(arg, "status"));
+        const char *next_sql = json_string_value(json_object_get(arg, "next_sql"));
+        const char *detail = json_string_value(json_object_get(arg, "detail"));
+        const char *sub_id = json_string_value(json_object_get(arg, "subscription_id"));
+        int mark_used = json_is_true(json_object_get(arg, "mark_used"));
+        const char *stale_code = json_string_value(json_object_get(arg, "stale_code"));
+        const char *stale_msg = json_string_value(json_object_get(arg, "stale_msg"));
+        sqlite3_int64 now_ms = (sqlite3_int64)json_integer_value(json_object_get(arg, "now_ms"));
+        if (id <= 0 || !owner || !token || !status || !next_sql)
+            return NULL;
+        const char *stored = (!strcmp(status, "retry") || !strcmp(status, "defer")) ? "pending" : status;
+        int attempt = !strcmp(status, "defer") ? 0 : 1;
+        sqlite3_stmt *s = NULL;
+        int ok = sqlite3_prepare_v2(db,
+                     "UPDATE main.completion_push_outbox SET status=?1,next_attempt_at=?2,attempt_count=attempt_count+?3,"
+                     "last_error=?4,claim_owner='',claim_token='',claim_expires_at=0,updated_at=datetime('now') "
+                     "WHERE id=?5 AND status='pending' AND claim_owner=?6 AND claim_token=?7 AND claim_token!='' AND claim_expires_at>?8",
+                     -1, &s, NULL) == SQLITE_OK &&
+                 sqlite3_bind_text(s, 1, stored, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+                 sqlite3_bind_text(s, 2, next_sql, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+                 sqlite3_bind_int(s, 3, attempt) == SQLITE_OK &&
+                 sqlite3_bind_text(s, 4, detail ? detail : "", -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+                 sqlite3_bind_int64(s, 5, id) == SQLITE_OK &&
+                 sqlite3_bind_text(s, 6, owner, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+                 sqlite3_bind_text(s, 7, token, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+                 sqlite3_bind_int64(s, 8, now_ms) == SQLITE_OK &&
+                 sqlite3_step(s) == SQLITE_DONE;
+        sqlite3_finalize(s);
+        if (ok && sub_id && *sub_id && mark_used) {
+            s = NULL;
+            if (sqlite3_prepare_v2(db, "UPDATE main.push_subscriptions SET last_used_at=datetime('now'),updated_at=datetime('now') WHERE id=?1", -1, &s, NULL) == SQLITE_OK) {
+                sqlite3_bind_text(s, 1, sub_id, -1, SQLITE_TRANSIENT);
+                sqlite3_step(s);
+                sqlite3_finalize(s);
+            }
+        } else if (ok && sub_id && *sub_id && stale_code && *stale_code) {
+            s = NULL;
+            if (sqlite3_prepare_v2(db,
+                    "UPDATE main.push_subscriptions SET status='stale',last_failure_code=?1,last_failure=?2,"
+                    "last_failure_at=datetime('now'),updated_at=datetime('now') WHERE id=?3",
+                    -1, &s, NULL) == SQLITE_OK) {
+                sqlite3_bind_text(s, 1, stale_code, -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(s, 2, stale_msg ? stale_msg : "", -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(s, 3, sub_id, -1, SQLITE_TRANSIENT);
+                sqlite3_step(s);
+                sqlite3_finalize(s);
+            }
+        }
+        return json_pack("{s:b}", "ok", ok);
+    }
+    if (op == 4) {
+        const char *cutoff_sql = json_string_value(json_object_get(arg, "cutoff_sql"));
+        if (!cutoff_sql)
+            return NULL;
+        sqlite3_stmt *s = NULL;
+        if (sqlite3_prepare_v2(db, "DELETE FROM main.completion_push_outbox WHERE status IN ('delivered','dead') AND updated_at<?1", -1, &s, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(s, 1, cutoff_sql, -1, SQLITE_TRANSIENT);
+            sqlite3_step(s);
+            sqlite3_finalize(s);
+        }
+        return json_pack("{s:b}", "ok", 1);
+    }
+    return NULL;
+}
