@@ -1,0 +1,296 @@
+namespace mentions
+
+priv const AGENT_MENTION_PREFIX: str = "agent:"
+priv const MODEL_QUERY_PREFIX: str = "model:"
+priv const SHORT_MODEL_QUERY_PREFIX: str = "m:"
+priv const SCOPED_MODEL_LIMIT: u64 = 12
+priv const LOOSE_MODEL_LIMIT: u64 = 6
+
+priv fn is_mention_boundary(ch: std.text.Char) -> bool {
+    std.text.is_whitespace(ch) || ch == '。' || ch == '、' || ch == '？' || ch == '！'
+}
+
+priv fn is_lookup_name_atom_rune(ch: std.text.Char) -> bool {
+    std.text.is_alphanumeric(ch) || ch == '_'
+}
+
+priv fn parse_quoted_tail(tail: str) -> Option<str> {
+    let out = ""
+    let escaped = false
+    for ch in tail.chars() {
+        if escaped {
+            std.text.push_char(mut out, ch)
+            escaped = false
+            continue
+        }
+        if ch == '\\' {
+            escaped = true
+            continue
+        }
+        if ch == '"' {
+            return .None // a closed quoted token is no longer active
+        }
+        std.text.push_char(mut out, ch)
+    }
+    if escaped { out.push("\\") }
+    .Some(move out)
+}
+
+priv fn is_reserved_agent_file_payload(payload: str) -> bool {
+    payload.starts_with(AGENT_MENTION_PREFIX)
+}
+
+priv fn model_query_prefix_len(query: str) -> u64 {
+    let low = std.text.ascii_lower_str(query)
+    if low.starts_with(MODEL_QUERY_PREFIX) { return MODEL_QUERY_PREFIX.len() }
+    if low.starts_with(SHORT_MODEL_QUERY_PREFIX) { return SHORT_MODEL_QUERY_PREFIX.len() }
+    0
+}
+
+pub fn is_scoped_model_query(query: str) -> bool {
+    model_query_prefix_len(query) != 0
+}
+
+// ActiveTokenAt returns the @ token containing the byte cursor. Tokens start
+// at the buffer beginning or after whitespace or one of the four CJK/fullwidth
+// sentence delimiters. Quoted tokens allow spaces and backslash escapes.
+pub fn active_token_at(text: str, cursor: u64) -> Option<ActiveToken> {
+    if cursor > text.len() { return .None }
+    let line_start: u64 = 0
+    let k: u64 = 0
+    while k < cursor {
+        if text.byte(k) == '\n' { line_start = k + 1 }
+        k += 1
+    }
+    let idx = cursor
+    while idx > line_start {
+        idx -= 1
+        if text.byte(idx) != '@' { continue }
+        if idx > 0 {
+            let prev_start = std.text.char_start_before(text, idx)
+            let prev = std.text.decode_char(text, prev_start).c
+            if !is_mention_boundary(prev) { continue }
+        }
+        let tail = text[(idx + 1)..cursor]
+        if tail.starts_with("agent:\"") {
+            let .Some(q) = parse_quoted_tail(tail[7..]) else { continue }
+            return .Some(ActiveToken { start: idx, end: cursor, query: move q, quoted: true, agent: true })
+        }
+        if tail.starts_with("\"") {
+            let .Some(q) = parse_quoted_tail(tail[1..]) else { continue }
+            return .Some(ActiveToken { start: idx, end: cursor, query: move q, quoted: true, agent: false })
+        }
+        if tail.starts_with(AGENT_MENTION_PREFIX) {
+            let q = tail[6..]
+            let bad = false
+            for ch in q.chars() {
+                if !is_lookup_name_atom_rune(ch) && ch != '-' && ch != '.' { bad = true; break }
+            }
+            if bad { continue }
+            return .Some(ActiveToken { start: idx, end: cursor, query: q.clone(), quoted: false, agent: true })
+        }
+        let has_delim = false
+        for ch in tail.chars() {
+            if std.text.is_whitespace(ch) || ch == '"' { has_delim = true; break }
+        }
+        if has_delim { continue }
+        return .Some(ActiveToken { start: idx, end: cursor, query: tail.clone(), quoted: false, agent: false })
+    }
+    .None
+}
+
+// InsertText returns a visible mention token. Paths needing spaces or quoting
+// are escaped using the @"..." form.
+pub fn insert_text(path: str, directory: bool) -> str {
+    let p = if is_reserved_agent_file_payload(path) || is_scoped_model_query(path) {
+        "./$path"
+    } else {
+        path.clone()
+    }
+    if directory && !p.ends_with("/") { p.push("/") }
+    if p.contains(" ") || p.contains("\t") || p.contains("\"") || p.contains("\\") {
+        let escaped = p.replace("\\", "\\\\").replace("\"", "\\\"")
+        return "@\"$escaped\""
+    }
+    "@$p"
+}
+
+priv fn looks_like_model_query(query: str, providers: [ModelProvider]) -> bool {
+    let low = std.text.ascii_lower_str(query)
+    let (provider_id, qualified) = if (try low.find(":")) is .Ok(cut) {
+        (low[0..cut].clone(), true)
+    } else {
+        (low, false)
+    }
+    let rune_count: u64 = 0
+    for _ in provider_id.chars() { rune_count += 1 }
+    for p in providers {
+        let id = std.text.ascii_lower_str(p.id)
+        if (qualified && id == provider_id) || (!qualified && rune_count >= 2 && id.starts_with(provider_id)) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn active_model_token(text: str, cursor: u64, providers: [ModelProvider]) -> Option<ModelToken> {
+    let .Some(active) = active_token_at(text, cursor) else { return .None }
+    if active.quoted || active.agent { return .None }
+    for ch in active.query.chars() {
+        if std.text.is_whitespace(ch) { return .None }
+    }
+    let prefix = model_query_prefix_len(active.query)
+    let stripped = active.query[prefix..].clone()
+    if prefix == 0 && !looks_like_model_query(stripped, providers) { return .None }
+    let end = text.len()
+    let pos = cursor
+    while pos < text.len() {
+        let d = std.text.decode_char(text, pos)
+        if std.text.is_whitespace(d.c) || d.c == '"' { end = pos; break }
+        pos += d.len
+    }
+    let tok = ActiveToken { start: active.start, end, query: stripped.clone(), quoted: false, agent: false }
+    if (try stripped.find("#")) is .Ok(cut) {
+        let ref_part = stripped[0..cut].clone()
+        let eff_part = stripped[(cut + 1)..].clone()
+        return .Some(ModelToken {
+            token: move tok,
+            scoped: prefix != 0,
+            reference: move ref_part,
+            effort_query: move eff_part,
+            effort_step: true,
+        })
+    }
+    .Some(ModelToken { token: move tok, scoped: prefix != 0, reference: "", effort_query: "", effort_step: false })
+}
+
+priv struct RankedModel {
+    provider: str,
+    reference: str,
+    option: ModelOption,
+    rank: i64,
+    provider_rank: i64,
+    order: u64,
+}
+
+priv fn model_match_rank(query: str, reference: str, opt: ModelOption) -> i64 {
+    let id = std.text.ascii_lower_str(opt.id)
+    let ref_low = std.text.ascii_lower_str(reference)
+    let alias_offset: i64 = if opt.alias { 0 } else { 1 }
+    if query.is_empty() { return alias_offset }
+    if id == query || ref_low == query { return 0 }
+    if id.starts_with(query) || ref_low.starts_with(query) { return 1 + alias_offset }
+    if ref_low.contains(query) { return 3 + alias_offset }
+    if std.text.ascii_lower_str(opt.name).contains(query) { return 5 }
+    -1
+}
+
+priv fn model_suggestion(reference: str, opt: ModelOption) -> ModelRow {
+    let badge = if opt.alias { "latest" } else { "" }
+    let desc = if !opt.name.is_empty() && opt.name != opt.id { opt.name.clone() } else { "" }
+    let ins = reference.clone()
+    let continues = false
+    if !opt.efforts.is_empty() {
+        if !desc.is_empty() { desc.push(" · ") }
+        desc.push("effort: ")
+        desc.push(std.text.join(opt.efforts, ", "))
+        ins = "@${MODEL_QUERY_PREFIX}${reference}#"
+        continues = true
+    }
+    ModelRow { label: reference.clone(), description: desc, badge, insert_text: ins, continues }
+}
+
+priv fn complete_model_efforts(tok: ModelToken, providers: [ModelProvider]) -> Vec<ModelRow> {
+    let rows: Vec<ModelRow> = []
+    let ref_full = tok.reference.clone()
+    let .Ok(cut) = (try ref_full.find(":")) else { return rows }
+    let pid = std.text.ascii_lower_str(ref_full[0..cut].clone())
+    let mid = std.text.ascii_lower_str(ref_full[(cut + 1)..].clone())
+    let eq = std.text.ascii_lower_str(tok.effort_query.clone())
+    for p in providers {
+        if std.text.ascii_lower_str(p.id) != pid { continue }
+        for opt in p.models {
+            if std.text.ascii_lower_str(opt.id) != mid || opt.efforts.is_empty() { continue }
+            let reference = "${p.id}:${opt.id}"
+            if "default".starts_with(eq) {
+                rows.push(ModelRow {
+                    label: reference.clone(),
+                    description: "No effort suffix: the agent or provider default applies",
+                    badge: "",
+                    insert_text: reference.clone(),
+                    continues: false,
+                })
+            }
+            for effort in opt.efforts {
+                if !std.text.ascii_lower_str(effort).starts_with(eq) { continue }
+                let value = "${reference}-${effort}"
+                let badge = if effort == opt.default_effort { "default" } else { "" }
+                rows.push(ModelRow {
+                    label: value.clone(),
+                    description: "${effort} effort",
+                    badge,
+                    insert_text: value,
+                    continues: false,
+                })
+            }
+            return rows
+        }
+    }
+    rows
+}
+
+pub fn complete_models(tok: ModelToken, providers: [ModelProvider]) -> Vec<ModelRow> {
+    if tok.effort_step { return complete_model_efforts(tok, providers) }
+    let query = std.text.ascii_lower_str(tok.token.query)
+    let ranked: Vec<RankedModel> = []
+    let best_ids: Vec<str> = []
+    let best_ranks: Vec<i64> = []
+    let order: u64 = 0
+    for p in providers {
+        for opt in p.models {
+            let reference = "${p.id}:${opt.id}"
+            let rank = model_match_rank(query, reference, opt)
+            if rank < 0 { continue }
+            let found = false
+            for idx in 0..best_ids.len() {
+                if best_ids[idx] == p.id {
+                    if rank < best_ranks[idx] { best_ranks[idx] = rank }
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                best_ids.push(p.id.clone())
+                best_ranks.push(rank)
+            }
+            ranked.push(RankedModel { provider: p.id.clone(), reference, option: opt.clone(), rank, provider_rank: rank, order })
+            order += 1
+        }
+    }
+    for i in 0..ranked.len() {
+        for idx in 0..best_ids.len() {
+            if best_ids[idx] == ranked[i].provider {
+                ranked[i].provider_rank = best_ranks[idx]
+                break
+            }
+        }
+    }
+    ranked.sort_by { a, b =>
+        if a.provider_rank < b.provider_rank { .Less }
+        else if a.provider_rank > b.provider_rank { .Greater }
+        else if a.rank < b.rank { .Less }
+        else if a.rank > b.rank { .Greater }
+        else if a.order < b.order { .Less }
+        else if a.order > b.order { .Greater }
+        else { .Equal }
+    }
+    let cap = if tok.scoped { SCOPED_MODEL_LIMIT } else { LOOSE_MODEL_LIMIT }
+    let rows: Vec<ModelRow> = []
+    let count: u64 = 0
+    for item in ranked {
+        if count >= cap { break }
+        rows.push(model_suggestion(item.reference, item.option))
+        count += 1
+    }
+    rows
+}

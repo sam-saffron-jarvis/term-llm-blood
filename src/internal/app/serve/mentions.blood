@@ -1,0 +1,353 @@
+namespace app.serve
+
+// POST /v1/mentions/search — project @-mention search and model completion.
+// Go: internal/app/serve/mentionsearch/search.go, models.go, serve_mentions_host.go.
+
+priv const MENTION_SEARCH_LIMIT: u64 = 10
+priv const MENTION_MAX_TEXT_BYTES: u64 = 262144
+
+priv struct MentionRequest {
+    text: str = "",
+    cursor_utf16: i64 = 0,
+    limit: i64 = 0,
+    project_id: str = "",
+    no_project: bool = false,
+    worktree_dir: str = "",
+}
+
+@derive(std.Json)
+priv struct MentionWireToken {
+    start_utf16: u64,
+    end_utf16: u64,
+    query: str,
+    quoted: bool,
+}
+
+@derive(std.Json)
+priv struct MentionWireItem {
+    path: str,
+    kind: str,
+    insert_text: str,
+    segments: Vec<mentions.Segment>,
+}
+
+@derive(std.Json)
+priv struct MentionWireModelItem {
+    label: str,
+    description: str,
+    badge: str,
+    insert_text: str,
+    continues: bool,
+}
+
+@derive(std.Json)
+priv struct SessionWorkspaceRow {
+    found: bool = false,
+    worktree_dir: str = "",
+    cwd: str = "",
+}
+
+priv fn decode_mention_request(body: str) -> Result<MentionRequest, str> {
+    let trimmed = body.trim()
+    if trimmed.is_empty() { return .Err("EOF") }
+    let out = MentionRequest {}
+    try {
+        let docs = std.json.Cursor.new(trimmed)
+        let .Some(root) = docs.next_doc()? else { return .Err("EOF") }
+        if !docs.at_end() { return .Err("request body must contain a single JSON object") }
+        if root.kind()? != .Object { return .Err("request body must be a JSON object") }
+        while (root.next_field()?) is .Some(field) {
+            let key = field.key_str()?
+            let val = field.value
+            if val.kind()? == .Null { continue }
+            match key {
+                "text" => { out.text = val.as_str()? },
+                "cursor_utf16" => { out.cursor_utf16 = val.as_i64()? },
+                "limit" => { out.limit = val.as_i64()? },
+                "project_id" => { out.project_id = val.as_str()? },
+                "no_project" => { out.no_project = val.as_bool()? },
+                "worktree_dir" => { out.worktree_dir = val.as_str()? },
+                _ => {},
+            }
+        }
+        .Ok(move out)
+    } catch {
+        _ => .Err("invalid JSON request body")
+    }
+}
+
+pub fn canonical_serve_path(path: str) -> Result<str, str> needs { std.sys.Fs, std.sys.FsSys } {
+    if path.trim().is_empty() { return .Err("empty path") }
+    let abs = worktree.absolute(path)
+    let resolved = std.sys.Fs.resolve(abs) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .Ok(std.path.normalize(abs)) }
+            return .Err("resolve path failed")
+        },
+    }
+    .Ok(std.path.normalize(resolved))
+}
+
+pub fn same_serve_path(a: str, b: str) -> bool needs { std.sys.Fs, std.sys.FsSys } {
+    let ta = a.trim()
+    let tb = b.trim()
+    if ta.is_empty() || tb.is_empty() { return ta.is_empty() && tb.is_empty() }
+    let ca = canonical_serve_path(ta)
+    let cb = canonical_serve_path(tb)
+    if (ca is .Ok(aa)) && (cb is .Ok(bb)) { return aa == bb }
+    std.path.normalize(ta) == std.path.normalize(tb)
+}
+
+pub fn managed_worktree_for_root(root: str, dir: str) -> Result<worktree.Checkout, str>
+needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process } {
+    let trimmed = dir.trim()
+    if trimmed.is_empty() { return .Err("dir is required") }
+    let mroot = match worktree.managed_root(root) {
+        .Ok(v) => move v,
+        .Err(e) => return .Err("resolve managed worktree root: $e"),
+    }
+    let mroot_canon = match canonical_serve_path(mroot) {
+        .Ok(v) => move v,
+        .Err(e) => return .Err("resolve managed worktree root: $e"),
+    }
+    let clean = std.path.normalize(trimmed)
+    let wt_dir = std.sys.Fs.resolve(clean) catch {
+        _ => return .Err("resolve worktree dir failed"),
+    }
+    let wt_parent = std.path.parent(wt_dir) ?? ""
+    if !wt_dir.starts_with("/") || !same_serve_path(wt_parent, mroot_canon) {
+        return .Err("worktree is not managed by term-llm")
+    }
+    let wt = match worktree.get(wt_dir, false) {
+        .Ok(v) => move v,
+        .Err(_) => return .Err("worktree does not belong to the current repository"),
+    }
+    if !same_serve_path(wt.repo_root, root) {
+        return .Err("worktree does not belong to the current repository")
+    }
+    let out = wt.clone()
+    out.dir = wt_dir
+    .Ok(move out)
+}
+
+pub fn current_git_root() -> Result<str, str> needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.FsSys } {
+    let cwd = std.sys.cwd() ?? return .Err("not a git repository")
+    if !worktree.is_git_repo(cwd) { return .Err("not a git repository") }
+    worktree.main_root(cwd)
+}
+
+priv fn session_workspace(sid: str) -> Option<SessionWorkspaceRow> needs { image.Native } {
+    if sid.is_empty() { return .None }
+    let raw = app.serve.sessions.storage(25, "{\"id\":${std.json.encode(sid)}}", 16384)
+    if raw.is_empty() { return .None }
+    let row = std.json.decode<SessionWorkspaceRow>(raw) catch { _ => return .None }
+    if !row.found { return .None }
+    .Some(move row)
+}
+
+priv fn resolve_mention_search_root(sid: str, requested_worktree: str) -> Result<str, str>
+needs { image.Native, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process } {
+    let cwd = std.sys.cwd() ?? return .Err("resolve server project root failed")
+    let base = canonical_serve_path(cwd)?
+    let git_root = current_git_root()
+    let candidate = ""
+    if !sid.is_empty() {
+        if session_workspace(sid) is .Some(row) {
+            candidate = row.worktree_dir.trim()
+            if candidate.is_empty() { candidate = row.cwd.trim() }
+        }
+    }
+    if candidate.is_empty() {
+        candidate = requested_worktree.trim()
+        if !candidate.is_empty() {
+            let .Ok(gr) = git_root else {
+                return .Err("worktree selection requires a Git project")
+            }
+            let wt = managed_worktree_for_root(gr, candidate)?
+            return canonical_serve_path(wt.dir)
+        }
+        if git_root is .Ok(gr) {
+            return canonical_serve_path(gr)
+        }
+        return .Ok(base)
+    }
+    let resolved = match canonical_serve_path(candidate) {
+        .Ok(v) => move v,
+        .Err(e) => return .Err("resolve session project root: $e"),
+    }
+    if git_root is .Ok(gr) {
+        let wt = match worktree.get(resolved, false) {
+            .Ok(v) => move v,
+            .Err(_) => return .Err("session project root does not belong to the served repository"),
+        }
+        if !same_serve_path(wt.repo_root, gr) {
+            return .Err("session project root does not belong to the served repository")
+        }
+        return canonical_serve_path(wt.dir)
+    }
+    if !same_serve_path(resolved, base) {
+        return .Err("session project root does not match the served project")
+    }
+    .Ok(resolved)
+}
+
+priv fn wire_token(text: str, cursor: u64, cursor_utf16: u64, token: mentions.ActiveToken) -> MentionWireToken {
+    let start_delta = mentions.utf16_len_range(text, token.start, cursor)
+    let end_delta = mentions.utf16_len_range(text, cursor, token.end)
+    MentionWireToken {
+        start_utf16: cursor_utf16 - start_delta,
+        end_utf16: cursor_utf16 + end_delta,
+        query: token.query.clone(),
+        quoted: token.quoted,
+    }
+}
+
+priv fn offered_mention_providers(provider_name: str, model_name: str) -> Vec<mentions.ModelProvider> {
+    let out: Vec<mentions.ModelProvider> = []
+    if provider_name.is_empty() { return out }
+    let models: Vec<mentions.ModelOption> = []
+    if !model_name.is_empty() {
+        models.push(mentions.ModelOption { id: model_name.clone(), name: model_name.clone() })
+    }
+    out.push(mentions.ModelProvider { id: provider_name.clone(), models: move models })
+    out
+}
+
+priv fn encode_mention_response(
+    active: bool,
+    token: Option<MentionWireToken>,
+    items: Vec<MentionWireItem>,
+    index_truncated: bool,
+    model_token: Option<MentionWireToken>,
+    model_items: Vec<MentionWireModelItem>,
+    model_only: bool,
+    models_pending: bool,
+) -> str {
+    let out = "{\"active\":${if active { "true" } else { "false" }}"
+    if token is .Some(t) {
+        out.push(",\"token\":${std.json.encode(t)}")
+    }
+    out.push(",\"items\":${std.json.encode(items)}")
+    if index_truncated { out.push(",\"index_truncated\":true") }
+    if model_token is .Some(mt) {
+        out.push(",\"model_token\":${std.json.encode(mt)}")
+    }
+    if !model_items.is_empty() {
+        out.push(",\"model_items\":${std.json.encode(model_items)}")
+    }
+    if model_only { out.push(",\"model_only\":true") }
+    if models_pending { out.push(",\"models_pending\":true") }
+    out.push("}")
+    out
+}
+
+pub fn handle_mentions_search(req: Request, provider_name: str, model_name: str)
+needs { image.Native, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process } {
+    if req.method != "POST" {
+        send_allow("POST", app.serve.sessions.openai_error("invalid_request_error", "method not allowed"))
+        return
+    }
+    if !mentions.enabled_from_env() {
+        send(200, "{\"active\":false,\"items\":[]}")
+        return
+    }
+    if !app.serve.sessions.is_json_content_type(req.content_type) {
+        send(415, app.serve.sessions.openai_error("invalid_request_error", "Content-Type must be application/json"))
+        return
+    }
+    let mreq = match decode_mention_request(req.body) {
+        .Ok(v) => move v,
+        .Err(e) => {
+            send(400, app.serve.sessions.openai_error("invalid_request_error", e))
+            return
+        },
+    }
+    if mreq.text.len() > MENTION_MAX_TEXT_BYTES {
+        send(413, app.serve.sessions.openai_error("invalid_request_error", "composer text is too large"))
+        return
+    }
+    let cursor = match mentions.utf16_to_byte_offset(mreq.text, mreq.cursor_utf16) {
+        .Ok(v) => v,
+        .Err(e) => {
+            send(400, app.serve.sessions.openai_error("invalid_request_error", e))
+            return
+        },
+    }
+    let cursor_utf16 = mreq.cursor_utf16.to_u64()
+    let active = false
+    let file_token: Option<MentionWireToken> = .None
+    let file_items: Vec<MentionWireItem> = []
+    let index_truncated = false
+    let model_token: Option<MentionWireToken> = .None
+    let model_items: Vec<MentionWireModelItem> = []
+    let model_only = false
+    let models_pending = false
+
+    if mentions.active_token_at(mreq.text, cursor) is .Some(token) {
+        if !token.quoted && !token.agent && token.query.len() >= 2 {
+            let providers = offered_mention_providers(provider_name, model_name)
+            if mentions.active_model_token(mreq.text, cursor, providers.view_of()) is .Some(mtok) {
+                active = true
+                model_only = mentions.model_token_owns(mtok)
+                model_token = .Some(wire_token(mreq.text, cursor, cursor_utf16, mtok.token))
+                for row in mentions.complete_models(mtok, providers.view_of()) {
+                    model_items.push(MentionWireModelItem {
+                        label: row.label.clone(),
+                        description: row.description.clone(),
+                        badge: row.badge.clone(),
+                        insert_text: row.insert_text.clone(),
+                        continues: row.continues,
+                    })
+                }
+            }
+        }
+        if !model_only {
+            let root_res = resolve_mention_search_root(req.sid, mreq.worktree_dir)
+            match root_res {
+                .Err(msg) => {
+                    if model_items.is_empty() && !models_pending {
+                        send(400, app.serve.sessions.openai_error("invalid_request_error", msg))
+                        return
+                    }
+                },
+                .Ok(root) => {
+                    match mentions.build_snapshot(root) {
+                        .Err(_) => {
+                            if model_items.is_empty() && !models_pending {
+                                send(500, app.serve.sessions.openai_error("server_error", "failed to build project mention index"))
+                                return
+                            }
+                        },
+                        .Ok(snap) => {
+                            let limit: u64 = if mreq.limit <= 0 || mreq.limit.to_u64() > MENTION_SEARCH_LIMIT {
+                                MENTION_SEARCH_LIMIT
+                            } else {
+                                mreq.limit.to_u64()
+                            }
+                            let matches = mentions.search_snapshot(snap, token.query, limit)
+                            for m in matches {
+                                if m.candidate >= snap.candidates.len() { continue }
+                                let cand = snap.candidates[m.candidate]
+                                let is_dir = cand.kind is .Directory
+                                file_items.push(MentionWireItem {
+                                    path: cand.path.clone(),
+                                    kind: if is_dir { "directory" } else { "file" },
+                                    insert_text: mentions.insert_text(cand.path, is_dir),
+                                    segments: mentions.match_segments(cand.path, m.positions.view_of()),
+                                })
+                            }
+                            active = true
+                            file_token = .Some(wire_token(mreq.text, cursor, cursor_utf16, token))
+                            index_truncated = snap.truncated
+                        },
+                    }
+                },
+            }
+        }
+    }
+
+    send(200, encode_mention_response(
+        active, file_token, file_items, index_truncated,
+        model_token, model_items, model_only, models_pending,
+    ))
+}
