@@ -99,4 +99,19 @@ with Chat(turns=[[ANSWER]], start=.08, gap=.06, cols=80, rows=24) as s:
     assert len(s.requests) == 1, s.requests
     assert export_path.read_bytes() == original
 
+# The fence names the file's language, as Go's embeddedFileFenceLanguage does.
+with Chat(turns=[[ANSWER]], start=.08, gap=.06, cols=80, rows=24) as s:
+    source = s.root / "sample.blood"
+    source.write_text("pub fn main() -> u8 { 0 }\n", encoding="utf-8")
+    s.send(f"/file {source}\r")
+    s.expect("Directory Access")
+    s.send("\t")
+    s.expect("Attached sample.blood")
+    s.send(QUESTION + "\r")
+    s.expect(ANSWER, timeout=5)
+    prompt = last_user_text(s.requests[0])
+    assert "```blood\npub fn main() -> u8 { 0 }\n" in prompt, prompt
+    s.read(0.35)
+    assert s.quit() == 0, s.text
+
 print("OK: /file attaches local text; /export writes markdown once and never clobbers")
