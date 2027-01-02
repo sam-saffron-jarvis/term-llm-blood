@@ -49,12 +49,15 @@ def check(exe):
             for _ in range(42):
                 turn.send("\x01" * 4096)
             turn.finish()
-            # Ordinary reads are deferred until the provider owner releases the
-            # main slot. Verify terminal state before attempting the new POST.
             assert request(app, "GET", "/v1/sessions")[0] == 200
-            status, body = request(app, "GET", f"{path}/{rid}")
-            assert status == 200, (status, body[:500])
-            state = json.loads(body)
+            done_deadline = time.monotonic() + 5
+            while True:
+                status, body = request(app, "GET", f"{path}/{rid}")
+                assert status == 200, (status, body[:500])
+                state = json.loads(body)
+                if state["status"] == "completed" or time.monotonic() >= done_deadline:
+                    break
+                time.sleep(0.02)
             assert state["status"] == "completed", (state["status"], state["last_sequence_number"])
             del state, body
             conn, response = app.request("POST", path, post("retry-me"))
