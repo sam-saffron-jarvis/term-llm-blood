@@ -156,6 +156,9 @@ The corpus has 88 session starts (versionless and v1–v87), 17 proxy starts, an
 - Pass the candidate and corpus directory to the [populated session cases](../tests/parity/sessions_variants.py) for additional historical backfills. The [session data-journey](../tests/migrate/test_sessions_journey.py), [private conversion](../tests/migrate/test_sessions_private.py), [proxy policy](../tests/migrate/test_proxy_policy.py), [proxy precision](../tests/migrate/test_proxy_precision.py), and [copy refusal](../tests/migrate/test_stores_copy.py) regressions take the absolute candidate path as their first argument. The precision test optionally takes `--go-helper` followed by the pinned oracle path.
 - The [session](../tests/parity/sessions_parity.py) and [proxy](../tests/parity/proxy_parity.py) differential drivers describe their candidate, pinned oracle, and older negative-control modes in `--help`. The [Go/Blood interchange](../tests/migrate/test_go_interchange.py), [session](../tests/migrate/test_stores_session_exchange.py), [Web](../tests/migrate/test_stores_web_exchange.py), and [proxy](../tests/migrate/test_stores_exchange.py) exchange tests use `GO_TERM_LLM` to name the pinned second executable and use synthetic loopback peers for bidirectional checks. No oracle is a runtime dependency.
 
-The port does not yet implement Go's inference-backed `memory freshen` or
-`memory consolidate` commands. They add no handover path to Blood's existing
-local memory-store commands.
+The port does not yet implement Go's `memory freshen`, `memory consolidate`,
+`memory images`, `memory fragments sync`, `memory search --embed-provider`, or
+the `--insights` and `--embed` / `--embed-provider` phases of `memory mine`
+(`--insights` and `--embed-provider` fail before calling a provider; the default
+`--embed` warns on stderr and skips). They add no handover path to Blood's
+existing local memory-store commands.

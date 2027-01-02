@@ -54,8 +54,12 @@ pub fn new_protection(cfg: MemoryConfig) -> Result<MemoryProtection, str> {
     }
     for i in 0..cfg.patterns.len() {
         let pat = cfg.patterns[i]
-        if !validate_custom_pattern(pat) {
-            return .Err("invalid memory.secrets.patterns entry ${i + 1}")
+        let compiled = match compile_regex(pat) {
+            .Ok(re) => move re,
+            .Err(reason) => return .Err("invalid memory.secrets.patterns[${i + 1}]: $reason"),
+        }
+        if regex_matches_empty(compiled) {
+            return .Err("invalid memory.secrets.patterns[${i + 1}]: pattern must not match empty string")
         }
         p.custom_patterns.push(pat.clone())
     }
@@ -280,6 +284,28 @@ priv fn is_word_byte(b: u8) -> bool {
     std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b) || b == '_'
 }
 
+priv fn starts_with_at(s: str, pos: u64, needle: str) -> bool {
+    let nlen = needle.len()
+    if pos + nlen > s.len() { return false }
+    for k in 0..nlen {
+        if s.byte(pos + k) != needle.byte(k) { return false }
+    }
+    true
+}
+
+priv fn ascii_lower(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str() catch { _ => text.clone() }
+}
+
 priv fn at_word_start(s: str, i: u64) -> bool {
     i == 0 || !is_word_byte(s.byte(i - 1))
 }
@@ -293,7 +319,7 @@ priv fn is_space_byte(b: u8) -> bool {
 }
 
 priv fn is_placeholder(text: str) -> bool {
-    let v = std.text.lower(text.trim())
+    let v = ascii_lower(text.trim())
     v.is_empty() || v == "[redacted]" || v == "redacted" || v == "withheld"
 }
 
@@ -306,7 +332,8 @@ priv fn is_numeric_uid_gid(text: str) -> bool {
 }
 
 priv fn record_hit(mut spans: Vec<Span>, mut hits: Vec<str>, mut seen: Set<str>, text: str, a: u64, b: u64, name: str, allow_placeholder: bool = false) {
-    if b <= a { return }
+    if b <= a || b > text.len() { return }
+    if !std.text.is_char_boundary(text, a) || !std.text.is_char_boundary(text, b) { return }
     if !allow_placeholder && is_placeholder(text[a..b]) { return }
     spans.push(Span { start: a, end: b })
     if seen.insert(name.clone()) { hits.push(name.clone()) }
@@ -317,9 +344,8 @@ priv fn scan_provider_keys(text: str, mut spans: Vec<Span>, mut hits: Vec<str>, 
     let i: u64 = 0
     while i < n {
         if !at_word_start(text, i) { i += 1; continue }
-        let rest = text[i..]
         // sk-, pk-, rk- + >=8 [A-Za-z0-9_-]
-        if rest.starts_with("sk-") || rest.starts_with("pk-") || rest.starts_with("rk-") {
+        if starts_with_at(text, i, "sk-") || starts_with_at(text, i, "pk-") || starts_with_at(text, i, "rk-") {
             let j = i + 3
             while j < n {
                 let c = text.byte(j)
@@ -332,8 +358,8 @@ priv fn scan_provider_keys(text: str, mut spans: Vec<Span>, mut hits: Vec<str>, 
             }
         }
         // ghp_, gho_, ghu_, ghs_, ghr_, github_pat_ + >=8 [A-Za-z0-9_]
-        let gh_len: u64 = if rest.starts_with("github_pat_") { 11 }
-            else if rest.starts_with("ghp_") || rest.starts_with("gho_") || rest.starts_with("ghu_") || rest.starts_with("ghs_") || rest.starts_with("ghr_") { 4 }
+        let gh_len: u64 = if starts_with_at(text, i, "github_pat_") { 11 }
+            else if starts_with_at(text, i, "ghp_") || starts_with_at(text, i, "gho_") || starts_with_at(text, i, "ghu_") || starts_with_at(text, i, "ghs_") || starts_with_at(text, i, "ghr_") { 4 }
             else { 0 }
         if gh_len > 0 {
             let j = i + gh_len
@@ -345,8 +371,8 @@ priv fn scan_provider_keys(text: str, mut spans: Vec<Span>, mut hits: Vec<str>, 
             }
         }
         // xox[abeoprs]- + >=8 [A-Za-z0-9-]
-        if rest.len() >= 5 && rest.starts_with("xox") && rest.byte(4) == '-' {
-            let k = rest.byte(3)
+        if i + 5 <= n && starts_with_at(text, i, "xox") && text.byte(i + 4) == '-' {
+            let k = text.byte(i + 3)
             if k == 'a' || k == 'b' || k == 'e' || k == 'o' || k == 'p' || k == 'r' || k == 's' {
                 let j = i + 5
                 while j < n {
@@ -361,7 +387,7 @@ priv fn scan_provider_keys(text: str, mut spans: Vec<Span>, mut hits: Vec<str>, 
             }
         }
         // glpat- + >=8 [A-Za-z0-9_-]
-        if rest.starts_with("glpat-") {
+        if starts_with_at(text, i, "glpat-") {
             let j = i + 6
             while j < n {
                 let c = text.byte(j)
@@ -374,7 +400,7 @@ priv fn scan_provider_keys(text: str, mut spans: Vec<Span>, mut hits: Vec<str>, 
             }
         }
         // AKIA + >=12 [0-9A-Z]
-        if rest.starts_with("AKIA") {
+        if starts_with_at(text, i, "AKIA") {
             let j = i + 4
             while j < n {
                 let c = text.byte(j)
@@ -387,7 +413,7 @@ priv fn scan_provider_keys(text: str, mut spans: Vec<Span>, mut hits: Vec<str>, 
             }
         }
         // AIza + >=20 [0-9A-Za-z_-]
-        if rest.starts_with("AIza") {
+        if starts_with_at(text, i, "AIza") {
             let j = i + 4
             while j < n {
                 let c = text.byte(j)
@@ -405,11 +431,11 @@ priv fn scan_provider_keys(text: str, mut spans: Vec<Span>, mut hits: Vec<str>, 
 
 priv fn match_pem_header(text: str, pos: u64, keyword: str) -> Option<u64> {
     let prefix = "-----$keyword "
-    if !text[pos..].starts_with(prefix) { return .None }
+    if !starts_with_at(text, pos, prefix) { return .None }
     let j = pos + prefix.len()
     // Zero or more `[A-Z0-9]+ ` words before `PRIVATE KEY-----`
     loop {
-        if text[j..].starts_with("PRIVATE KEY-----") {
+        if starts_with_at(text, j, "PRIVATE KEY-----") {
             return .Some(j + 16)
         }
         let start = j
@@ -423,12 +449,12 @@ priv fn scan_private_keys(text: str, mut spans: Vec<Span>, mut hits: Vec<str>, m
     let n = text.len()
     let i: u64 = 0
     while i < n {
-        if text.byte(i) == '-' && text[i..].starts_with("-----BEGIN ") {
+        if text.byte(i) == '-' && starts_with_at(text, i, "-----BEGIN ") {
             if match_pem_header(text, i, "BEGIN") is .Some(after_begin) {
                 let j = after_begin
                 let end = n
                 while j < n {
-                    if text.byte(j) == '-' && text[j..].starts_with("-----END ") {
+                    if text.byte(j) == '-' && starts_with_at(text, j, "-----END ") {
                         if match_pem_header(text, j, "END") is .Some(after_end) {
                             end = after_end
                             break
@@ -466,8 +492,8 @@ priv fn scan_auth_headers(text: str, lower: str, mut spans: Vec<Span>, mut hits:
     let i: u64 = 0
     while i < n {
         if !at_word_start(lower, i) { i += 1; continue }
-        let klen: u64 = if lower[i..].starts_with("proxy-authorization") { 19 }
-            else if lower[i..].starts_with("authorization") { 13 }
+        let klen: u64 = if starts_with_at(lower, i, "proxy-authorization") { 19 }
+            else if starts_with_at(lower, i, "authorization") { 13 }
             else { 0 }
         if klen == 0 { i += 1; continue }
         let j = i + klen
@@ -486,9 +512,9 @@ priv fn scan_auth_headers(text: str, lower: str, mut spans: Vec<Span>, mut hits:
         }
         let val_start = j
         // Optional `(basic|bearer|token)\s+` prefix
-        let prefix_len: u64 = if lower[j..].starts_with("bearer") { 6 }
-            else if lower[j..].starts_with("basic") { 5 }
-            else if lower[j..].starts_with("token") { 5 }
+        let prefix_len: u64 = if starts_with_at(lower, j, "bearer") { 6 }
+            else if starts_with_at(lower, j, "basic") { 5 }
+            else if starts_with_at(lower, j, "token") { 5 }
             else { 0 }
         if prefix_len > 0 && j + prefix_len < n && is_space_byte(lower.byte(j + prefix_len)) {
             j = skip_spaces(lower, j + prefix_len)
@@ -513,8 +539,8 @@ priv fn scan_cookies(text: str, lower: str, mut spans: Vec<Span>, mut hits: Vec<
     let i: u64 = 0
     while i < n {
         if !at_word_start(lower, i) { i += 1; continue }
-        let klen: u64 = if lower[i..].starts_with("set-cookie") { 10 }
-            else if lower[i..].starts_with("cookie") { 6 }
+        let klen: u64 = if starts_with_at(lower, i, "set-cookie") { 10 }
+            else if starts_with_at(lower, i, "cookie") { 6 }
             else { 0 }
         if klen > 0 {
             let j = i + klen
@@ -542,10 +568,10 @@ priv fn scan_cookies(text: str, lower: str, mut spans: Vec<Span>, mut hits: Vec<
             }
         }
         // curl ... -b <val>
-        if text[i..].starts_with("curl") && at_word_end(text, i + 4) {
+        if starts_with_at(text, i, "curl") && at_word_end(text, i + 4) {
             let j = i + 4
             while j < n && text.byte(j) != '|' && text.byte(j) != ';' && text.byte(j) != '&' && text.byte(j) != '\n' {
-                if is_space_byte(text.byte(j)) && text[j + 1..].starts_with("-b") && j + 3 < n && is_space_byte(text.byte(j + 3)) {
+                if is_space_byte(text.byte(j)) && starts_with_at(text, j + 1, "-b") && j + 3 < n && is_space_byte(text.byte(j + 3)) {
                     let v = skip_spaces(text, j + 3)
                     if v < n {
                         let c = text.byte(v)
@@ -577,12 +603,12 @@ priv fn scan_cli_users(text: str, lower: str, mut spans: Vec<Span>, mut hits: Ve
     let i: u64 = 0
     while i < n {
         // curl ... (-u|--user) <val>
-        if at_word_start(text, i) && text[i..].starts_with("curl") && at_word_end(text, i + 4) {
+        if at_word_start(text, i) && starts_with_at(text, i, "curl") && at_word_end(text, i + 4) {
             let j = i + 4
             while j < n && text.byte(j) != '|' && text.byte(j) != ';' && text.byte(j) != '&' && text.byte(j) != '\n' {
                 if is_space_byte(text.byte(j)) {
-                    let flen: u64 = if text[j + 1..].starts_with("--user") { 6 }
-                        else if text[j + 1..].starts_with("-u") { 2 }
+                    let flen: u64 = if starts_with_at(text, j + 1, "--user") { 6 }
+                        else if starts_with_at(text, j + 1, "-u") { 2 }
                         else { 0 }
                     if flen > 0 {
                         let sep = j + 1 + flen
@@ -613,10 +639,10 @@ priv fn scan_cli_users(text: str, lower: str, mut spans: Vec<Span>, mut hits: Ve
         }
         // Generic --?user(?:name)?(?:\s+|=)["']?([^\s"':]+:[^\s"']+)["']?
         if i == 0 || is_space_byte(text.byte(i - 1)) {
-            let dlen: u64 = if lower[i..].starts_with("--username") { 10 }
-                else if lower[i..].starts_with("-username") { 9 }
-                else if lower[i..].starts_with("--user") { 6 }
-                else if lower[i..].starts_with("-user") { 5 }
+            let dlen: u64 = if starts_with_at(lower, i, "--username") { 10 }
+                else if starts_with_at(lower, i, "-username") { 9 }
+                else if starts_with_at(lower, i, "--user") { 6 }
+                else if starts_with_at(lower, i, "-user") { 5 }
                 else { 0 }
             if dlen > 0 {
                 let sep = i + dlen
@@ -630,7 +656,7 @@ priv fn scan_cli_users(text: str, lower: str, mut spans: Vec<Span>, mut hits: Ve
                         v += 1
                     }
                     if colon_pos > start && v > colon_pos + 1 {
-                        if !is_numeric_uid_gid(text[start..v]) {
+                        if std.text.is_char_boundary(text, start) && std.text.is_char_boundary(text, v) && !is_numeric_uid_gid(text[start..v]) {
                             record_hit(mut spans, mut hits, mut seen, text, start, v, "cli-user")
                         }
                         i = v
@@ -647,7 +673,7 @@ priv fn scan_url_userinfo(text: str, mut spans: Vec<Span>, mut hits: Vec<str>, m
     let n = text.len()
     let i: u64 = 0
     while i + 3 < n {
-        if text[i..].starts_with("://") {
+        if starts_with_at(text, i, "://") {
             let start = i + 3
             let j = start
             let colon_pos: u64 = 0
@@ -678,13 +704,12 @@ priv fn scan_url_params(text: str, lower: str, mut spans: Vec<Span>, mut hits: V
     while i < n {
         let c = lower.byte(i)
         if c == '?' || c == '&' {
-            let rest = lower[i + 1..]
-            let klen: u64 = if rest.starts_with("access_token=") { 13 }
-                else if rest.starts_with("auth_token=") { 11 }
-                else if rest.starts_with("password=") { 9 }
-                else if rest.starts_with("api_key=") || rest.starts_with("api-key=") { 8 }
-                else if rest.starts_with("apikey=") || rest.starts_with("secret=") { 7 }
-                else if rest.starts_with("token=") { 6 }
+            let klen: u64 = if starts_with_at(lower, i + 1, "access_token=") { 13 }
+                else if starts_with_at(lower, i + 1, "auth_token=") { 11 }
+                else if starts_with_at(lower, i + 1, "password=") { 9 }
+                else if starts_with_at(lower, i + 1, "api_key=") || starts_with_at(lower, i + 1, "api-key=") { 8 }
+                else if starts_with_at(lower, i + 1, "apikey=") || starts_with_at(lower, i + 1, "secret=") { 7 }
+                else if starts_with_at(lower, i + 1, "token=") { 6 }
                 else { 0 }
             if klen > 0 {
                 let start = i + 1 + klen
@@ -706,22 +731,21 @@ priv fn scan_url_params(text: str, lower: str, mut spans: Vec<Span>, mut hits: V
 }
 
 priv fn match_named_key(lower: str, pos: u64) -> u64 {
-    let r = lower[pos..]
     for (prefix, suffix) in [
         ("api", "key"), ("access", "token"), ("auth", "token"), ("refresh", "token"),
         ("bearer", "token"), ("bot", "token"), ("client", "secret"), ("secret", "key"),
         ("private", "key"),
     ] {
-        if r.starts_with(prefix) {
-            let j = prefix.len()
-            if j < r.len() && (r.byte(j) == ' ' || r.byte(j) == '_' || r.byte(j) == '-') { j += 1 }
-            if r[j..].starts_with(suffix) && at_word_end(lower, pos + j + suffix.len()) {
-                return j + suffix.len()
+        if starts_with_at(lower, pos, prefix) {
+            let j = pos + prefix.len()
+            if j < lower.len() && (lower.byte(j) == ' ' || lower.byte(j) == '_' || lower.byte(j) == '-') { j += 1 }
+            if starts_with_at(lower, j, suffix) && at_word_end(lower, j + suffix.len()) {
+                return (j - pos) + suffix.len()
             }
         }
     }
-    if r.starts_with("password") && at_word_end(lower, pos + 8) { return 8 }
-    if r.starts_with("passwd") && at_word_end(lower, pos + 6) { return 6 }
+    if starts_with_at(lower, pos, "password") && at_word_end(lower, pos + 8) { return 8 }
+    if starts_with_at(lower, pos, "passwd") && at_word_end(lower, pos + 6) { return 6 }
     0
 }
 
@@ -730,7 +754,7 @@ priv fn scan_named_credentials(text: str, lower: str, mut spans: Vec<Span>, mut 
     let i: u64 = 0
     while i < n {
         // CLI flag `--<namedKey> <val>` or `--<namedKey>=<val>`
-        if (i == 0 || is_space_byte(lower.byte(i - 1))) && lower[i..].starts_with("--") {
+        if (i == 0 || is_space_byte(lower.byte(i - 1))) && starts_with_at(lower, i, "--") {
             let klen = match_named_key(lower, i + 2)
             if klen > 0 {
                 let sep = i + 2 + klen
@@ -797,7 +821,7 @@ priv fn scan_bearer(text: str, lower: str, mut spans: Vec<Span>, mut hits: Vec<s
     let n = lower.len()
     let i: u64 = 0
     while i < n {
-        if at_word_start(lower, i) && lower[i..].starts_with("bearer") && i + 6 < n && is_space_byte(lower.byte(i + 6)) {
+        if at_word_start(lower, i) && starts_with_at(lower, i, "bearer") && i + 6 < n && is_space_byte(lower.byte(i + 6)) {
             let start = skip_spaces(lower, i + 6)
             let j = start
             while j < n {
@@ -817,278 +841,15 @@ priv fn scan_bearer(text: str, lower: str, mut spans: Vec<Span>, mut hits: Vec<s
     }
 }
 
-// ── Custom owner regex patterns (clean backtracking matcher for RE2 subset) ───
-
-priv enum ReAtom {
-    Lit { ch: u8 },
-    Any,
-    Digit,
-    Word,
-    Space,
-    Class { chars: Vec<u8>, ranges: Vec<(u8, u8)>, neg: bool },
-    Group { alts: Vec<Vec<ReNode>> },
-    AnchorStart,
-    AnchorEnd,
-    WordBound,
-}
-
-priv struct ReNode {
-    atom: ReAtom,
-    min_rep: u64 = 1,
-    max_rep: u64 = 1, // 0 = unbounded
-}
-
-priv struct ReCompiled {
-    alts: Vec<Vec<ReNode>>,
-    nocase: bool,
-}
-
-priv fn re_parse_class(pat: str, start: u64) -> Option<(ReAtom, u64)> {
-    let i = start
-    if i >= pat.len() { return .None }
-    let neg = false
-    if pat.byte(i) == '^' { neg = true; i += 1 }
-    let chars: Vec<u8> = []
-    let ranges: Vec<(u8, u8)> = []
-    let first = true
-    while i < pat.len() {
-        if !first && pat.byte(i) == ']' {
-            return .Some((.Class { chars: move chars, ranges: move ranges, neg }, i + 1))
-        }
-        first = false
-        let c = pat.byte(i)
-        if c == '\\' && i + 1 < pat.len() {
-            i += 1
-            c = pat.byte(i)
-            match c {
-                'd' => { ranges.push(('0', '9')); i += 1; continue },
-                'w' => { ranges.push(('a', 'z')); ranges.push(('A', 'Z')); ranges.push(('0', '9')); chars.push('_'); i += 1; continue },
-                's' => { chars.push(' '); chars.push('\t'); chars.push('\n'); chars.push('\r'); i += 1; continue },
-                'n' => { c = '\n' },
-                'r' => { c = '\r' },
-                't' => { c = '\t' },
-                _ => {},
-            }
-        }
-        if i + 2 < pat.len() && pat.byte(i + 1) == '-' && pat.byte(i + 2) != ']' {
-            let hi = pat.byte(i + 2)
-            ranges.push((c, hi))
-            i += 3
-        } else {
-            chars.push(c)
-            i += 1
-        }
-    }
-    .None
-}
-
-priv fn re_parse_alts(pat: str, start_pos: u64, stop_paren: bool) -> Option<(Vec<Vec<ReNode>>, u64)> {
-    let pos = start_pos
-    let alts: Vec<Vec<ReNode>> = []
-    let seq: Vec<ReNode> = []
-    while pos < pat.len() {
-        let c = pat.byte(pos)
-        if c == ')' {
-            if !stop_paren { return .None }
-            alts.push(move seq)
-            return .Some((move alts, pos + 1))
-        }
-        if c == '|' {
-            alts.push(move seq)
-            seq = []
-            pos += 1
-            continue
-        }
-        let atom: ReAtom = if c == '.' {
-            pos += 1
-            .Any
-        } else if c == '^' {
-            pos += 1
-            .AnchorStart
-        } else if c == '$' {
-            pos += 1
-            .AnchorEnd
-        } else if c == '[' {
-            let .Some((cls, next)) = re_parse_class(pat, pos + 1) else { return .None }
-            pos = next
-            move cls
-        } else if c == '(' {
-            pos += 1
-            if pat[pos..].starts_with("?:") { pos += 2 }
-            let .Some((sub, next)) = re_parse_alts(pat, pos, true) else { return .None }
-            pos = next
-            .Group { alts: move sub }
-        } else if c == '\\' {
-            if pos + 1 >= pat.len() { return .None }
-            let esc = pat.byte(pos + 1)
-            pos += 2
-            match esc {
-                'd' => .Digit,
-                'w' => .Word,
-                's' => .Space,
-                'b' => .WordBound,
-                'n' => .Lit { ch: '\n' },
-                'r' => .Lit { ch: '\r' },
-                't' => .Lit { ch: '\t' },
-                _ => .Lit { ch: esc },
-            }
-        } else if c == '*' || c == '+' || c == '?' {
-            return .None
-        } else {
-            pos += 1
-            .Lit { ch: c }
-        }
-        let min_rep: u64 = 1
-        let max_rep: u64 = 1
-        if pos < pat.len() {
-            let q = pat.byte(pos)
-            if q == '*' { min_rep = 0; max_rep = 0; pos += 1 }
-            else if q == '+' { min_rep = 1; max_rep = 0; pos += 1 }
-            else if q == '?' { min_rep = 0; max_rep = 1; pos += 1 }
-            else if q == '{' {
-                let close = pat.find_from("}", pos + 1) ?? return .None
-                let inside = pat[pos + 1..close]
-                if inside.contains(",") {
-                    let comma = inside.find(",") ?? return .None
-                    min_rep = std.num.parse_u64(inside[..comma]) catch { _ => return .None }
-                    let hi_s = inside[comma + 1..]
-                    max_rep = if hi_s.is_empty() { 0 } else { std.num.parse_u64(hi_s) catch { _ => return .None } }
-                    if max_rep != 0 && max_rep < min_rep { return .None }
-                } else {
-                    let exact = std.num.parse_u64(inside) catch { _ => return .None }
-                    min_rep = exact
-                    max_rep = exact
-                }
-                pos = close + 1
-            }
-            if pos < pat.len() && pat.byte(pos) == '?' && (q == '*' || q == '+' || q == '?' || q == '{') {
-                pos += 1
-            }
-        }
-        seq.push(ReNode { atom: move atom, min_rep, max_rep })
-    }
-    if stop_paren { return .None }
-    alts.push(move seq)
-    .Some((move alts, pos))
-}
-
-priv fn re_compile(raw: str) -> Option<ReCompiled> {
-    if raw.is_empty() { return .None }
-    let pat = raw.clone()
-    let nocase = false
-    if pat.starts_with("(?i)") {
-        nocase = true
-        pat = pat[4..].clone()
-    }
-    let .Some((alts, end)) = re_parse_alts(pat, 0, false) else { return .None }
-    if end != pat.len() { return .None }
-    .Some(ReCompiled { alts: move alts, nocase })
-}
-
-priv fn re_match_byte(atom: ReAtom, b: u8, nocase: bool) -> bool {
-    match atom {
-        .Lit { ch } => if nocase { std.text.ascii_lower(b) == std.text.ascii_lower(ch) } else { b == ch },
-        .Any => b != '\n',
-        .Digit => std.text.is_ascii_digit(b),
-        .Word => is_word_byte(b),
-        .Space => is_space_byte(b),
-        .Class { chars, ranges, neg } => {
-            let lb = if nocase { std.text.ascii_lower(b) } else { b }
-            let hit = false
-            for c in chars {
-                let lc = if nocase { std.text.ascii_lower(c) } else { c }
-                if lb == lc { hit = true; break }
-            }
-            if !hit {
-                for (lo, hi) in ranges {
-                    let l_lo = if nocase { std.text.ascii_lower(lo) } else { lo }
-                    let l_hi = if nocase { std.text.ascii_lower(hi) } else { hi }
-                    if lb >= l_lo && lb <= l_hi { hit = true; break }
-                }
-            }
-            hit != neg
-        },
-        _ => false,
-    }
-}
-
-priv fn re_match_seq(seq: [ReNode], idx: u64, text: str, pos: u64, nocase: bool, depth: u64) -> Option<u64> {
-    if depth > 64 { return .None }
-    if idx >= seq.len() { return .Some(pos) }
-    let node = seq[idx]
-    if node.atom is .AnchorStart {
-        return if pos == 0 { re_match_seq(seq, idx + 1, text, pos, nocase, depth + 1) } else { .None }
-    }
-    if node.atom is .AnchorEnd {
-        return if pos == text.len() { re_match_seq(seq, idx + 1, text, pos, nocase, depth + 1) } else { .None }
-    }
-    if node.atom is .WordBound {
-        let left = pos > 0 && is_word_byte(text.byte(pos - 1))
-        let right = pos < text.len() && is_word_byte(text.byte(pos))
-        return if left != right { re_match_seq(seq, idx + 1, text, pos, nocase, depth + 1) } else { .None }
-    }
-    // Collect greedy repetition positions, then backtrack from longest to shortest.
-    let positions: Vec<u64> = [pos]
-    let cur = pos
-    let count: u64 = 0
-    while node.max_rep == 0 || count < node.max_rep {
-        let next: Option<u64> = match node.atom {
-            .Group { alts } => {
-                let best: Option<u64> = .None
-                for alt in alts {
-                    if re_match_seq(alt.view_of(), 0, text, cur, nocase, depth + 1) is .Some(end) {
-                        best = .Some(end)
-                        break
-                    }
-                }
-                best
-            },
-            _ => {
-                if cur < text.len() && re_match_byte(node.atom, text.byte(cur), nocase) { .Some(cur + 1) } else { .None }
-            },
-        }
-        let .Some(next_pos) = next else { break }
-        if next_pos == cur && node.max_rep == 0 { break }
-        cur = next_pos
-        count += 1
-        positions.push(cur)
-    }
-    if count < node.min_rep { return .None }
-    let k = count
-    loop {
-        if re_match_seq(seq, idx + 1, text, positions[k], nocase, depth + 1) is .Some(end) {
-            return .Some(end)
-        }
-        if k == node.min_rep { break }
-        k -= 1
-    }
-    .None
-}
-
-priv fn re_match_at(re: ReCompiled, text: str, pos: u64) -> Option<u64> {
-    for alt in re.alts {
-        if re_match_seq(alt.view_of(), 0, text, pos, re.nocase, 0) is .Some(end) {
-            return .Some(end)
-        }
-    }
-    .None
-}
-
-pub fn validate_custom_pattern(pat: str) -> bool {
-    let .Some(re) = re_compile(pat) else { return false }
-    if re_match_at(re, "", 0).is_some() { return false }
-    true
-}
-
 priv fn scan_custom_pattern(text: str, pat: str, name: str, mut spans: Vec<Span>, mut hits: Vec<str>, mut seen: Set<str>) {
-    let .Some(re) = re_compile(pat) else { return }
+    let .Ok(re) = compile_regex(pat) else { return }
     let i: u64 = 0
     while i < text.len() {
-        if re_match_at(re, text, i) is .Some(end) && end > i {
+        if regex_match_at(re, text, i) is .Some(end) && end > i {
             record_hit(mut spans, mut hits, mut seen, text, i, end, name, true)
             i = end
         } else {
-            i += 1
+            i += utf8_char_len(text.byte(i))
         }
     }
 }
@@ -1100,7 +861,7 @@ pub fn redact(p: MemoryProtection, text: str) -> RedactResult {
     let spans: Vec<Span> = []
     let hits: Vec<str> = []
     let seen: Set<str> = Set.new()
-    let lower = std.text.lower(text)
+    let lower = ascii_lower(text)
 
     if detector_active(p, "provider-key") { scan_provider_keys(text, mut spans, mut hits, mut seen) }
     if detector_active(p, "private-key") { scan_private_keys(text, mut spans, mut hits, mut seen) }
@@ -1202,187 +963,87 @@ pub fn provider_error(p: MemoryProtection, operation: str, err: str) -> str {
     "$operation: ${sanitize(p, err)}"
 }
 
-priv fn yaml_strip_comment(line: str) -> str {
-    let in_sq = false
-    let in_dq = false
-    let i: u64 = 0
-    while i < line.len() {
-        let c = line.byte(i)
-        if in_dq {
-            if c == '\\' && i + 1 < line.len() { i += 2; continue }
-            if c == '"' { in_dq = false }
-        } else if in_sq {
-            if c == '\'' {
-                if i + 1 < line.len() && line.byte(i + 1) == '\'' { i += 2; continue }
-                in_sq = false
-            }
-        } else {
-            if c == '"' { in_dq = true }
-            else if c == '\'' { in_sq = true }
-            else if c == '#' && (i == 0 || line.byte(i - 1) == ' ' || line.byte(i - 1) == '\t') {
-                return line[..i].trim()
-            }
-        }
-        i += 1
+priv fn decode_json_string_list(cur: std.json.Cursor, field_name: str) -> Result<Vec<str>, str> fails { std.json.Bad } {
+    let k = cur.kind()?
+    if k == .Null { return .Ok([]) }
+    if k != .Array {
+        return .Err("invalid $field_name: expected a list of strings")
     }
-    line.trim()
-}
-
-pub fn yaml_unquote(raw: str) -> str {
-    let s = raw.trim()
-    if s.len() >= 2 && s.byte(0) == '"' && s.byte(s.len() - 1) == '"' {
-        // Use JSON string decoder for standard double-quoted YAML escapes.
-        let cur = std.json.Cursor.new(s)
-        return cur.as_str() catch { _ => s[1..s.len() - 1].clone() }
-    }
-    if s.len() >= 2 && s.byte(0) == '\'' && s.byte(s.len() - 1) == '\'' {
-        return s[1..s.len() - 1].clone().replace("''", "'")
-    }
-    s
-}
-
-priv fn yaml_parse_flow_list(raw: str) -> Vec<str> {
     let out: Vec<str> = []
-    let s = raw.trim()
-    if !s.starts_with("[") || !s.ends_with("]") { return out }
-    let inner = s[1..s.len() - 1]
-    let cur = ""
-    let in_sq = false
-    let in_dq = false
-    let i: u64 = 0
-    while i < inner.len() {
-        let c = inner.byte(i)
-        if in_dq {
-            cur.push_byte(c)
-            if c == '\\' && i + 1 < inner.len() {
-                i += 1
-                cur.push_byte(inner.byte(i))
-            } else if c == '"' { in_dq = false }
-        } else if in_sq {
-            cur.push_byte(c)
-            if c == '\'' { in_sq = false }
-        } else if c == '"' {
-            in_dq = true
-            cur.push_byte(c)
-        } else if c == '\'' {
-            in_sq = true
-            cur.push_byte(c)
-        } else if c == ',' {
-            let item = yaml_unquote(cur)
-            if !item.is_empty() { out.push(move item) }
-            cur = ""
-        } else {
-            cur.push_byte(c)
+    let mut_cur = cur
+    while (mut_cur.next_elem()?) is .Some(elem) {
+        if elem.kind()? != .Str {
+            return .Err("invalid $field_name: every entry must be a string")
         }
-        i += 1
+        out.push(elem.as_str()?)
     }
-    let last = yaml_unquote(cur)
-    if !last.is_empty() { out.push(move last) }
-    out
+    .Ok(move out)
 }
 
-priv fn yaml_indent(line: str) -> u64 {
-    let n: u64 = 0
-    while n < line.len() && line.byte(n) == ' ' { n += 1 }
-    n
+pub fn decode_memory_config_json(json_doc: str) -> Result<MemoryConfig, str> {
+    decode_memory_config_json_inner(json_doc) catch {
+        std.json.Bad { .. } => .Err("invalid memory configuration JSON"),
+    }
 }
 
-pub fn parse_memory_config_yaml(raw: str) -> MemoryConfig {
+priv fn decode_memory_config_json_inner(json_doc: str) -> Result<MemoryConfig, str> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(json_doc)
+    if root.kind()? != .Object { return .Err("invalid configuration root: expected mapping") }
+    let .Some(mem) = root.opt_field("memory")? else { return .Ok(MemoryConfig {}) }
+    let mk = mem.kind()?
+    if mk == .Null { return .Ok(MemoryConfig {}) }
+    if mk != .Object { return .Err("invalid memory configuration: expected mapping") }
     let cfg = MemoryConfig {}
-    let in_memory = false
-    let mem_indent: u64 = 0
-    let in_secrets = false
-    let sec_indent: u64 = 0
-    let list_target = "" // "exclude" | "disable" | "patterns"
-    let list_indent: u64 = 0
-
-    for line in raw.split("\n") {
-        let clean = yaml_strip_comment(line)
-        if clean.is_empty() { continue }
-        let ind = yaml_indent(line)
-        if ind == 0 {
-            in_memory = false
-            in_secrets = false
-            list_target = ""
-            if clean == "memory:" {
-                in_memory = true
-                mem_indent = 0
+    if (mem.opt_field("exclude_paths")?) is .Some(ep) {
+        cfg.exclude_paths = (decode_json_string_list(ep, "memory.exclude_paths")?)?
+    }
+    if (mem.opt_field("secrets")?) is .Some(sec) {
+        let sk = sec.kind()?
+        if sk != .Null {
+            if sk != .Object { return .Err("invalid memory.secrets: expected mapping") }
+            if (sec.opt_field("disable")?) is .Some(dis) {
+                cfg.disable = (decode_json_string_list(dis, "memory.secrets.disable")?)?
             }
-            continue
-        }
-        if !in_memory { continue }
-        if ind <= mem_indent {
-            in_memory = false
-            in_secrets = false
-            list_target = ""
-            continue
-        }
-        if !list_target.is_empty() {
-            if clean.starts_with("- ") && ind >= list_indent {
-                let item = yaml_unquote(clean[2..])
-                if list_target == "exclude" { cfg.exclude_paths.push(move item) }
-                else if list_target == "disable" { cfg.disable.push(move item) }
-                else if list_target == "patterns" { cfg.patterns.push(move item) }
-                continue
-            }
-            if ind <= list_indent && !clean.starts_with("- ") {
-                list_target = ""
-            }
-        }
-        if in_secrets && ind <= sec_indent {
-            in_secrets = false
-        }
-        if !in_secrets {
-            if clean == "secrets:" {
-                in_secrets = true
-                sec_indent = ind
-                continue
-            }
-            if clean.starts_with("exclude_paths:") {
-                let val = clean[14..].trim()
-                if val.is_empty() {
-                    list_target = "exclude"
-                    list_indent = ind
-                } else if val.starts_with("[") {
-                    for item in yaml_parse_flow_list(val) { cfg.exclude_paths.push(item.clone()) }
-                }
-                continue
-            }
-        } else {
-            if clean.starts_with("disable:") {
-                let val = clean[8..].trim()
-                if val.is_empty() {
-                    list_target = "disable"
-                    list_indent = ind
-                } else if val.starts_with("[") {
-                    for item in yaml_parse_flow_list(val) { cfg.disable.push(item.clone()) }
-                }
-                continue
-            }
-            if clean.starts_with("patterns:") {
-                let val = clean[9..].trim()
-                if val.is_empty() {
-                    list_target = "patterns"
-                    list_indent = ind
-                } else if val.starts_with("[") {
-                    for item in yaml_parse_flow_list(val) { cfg.patterns.push(item.clone()) }
-                }
-                continue
+            if (sec.opt_field("patterns")?) is .Some(pats) {
+                cfg.patterns = (decode_json_string_list(pats, "memory.secrets.patterns")?)?
             }
         }
     }
-    cfg
+    .Ok(move cfg)
 }
 
-/// Load trusted owner `memory:` config from the YAML config file.
+/// Load trusted owner `memory:` config via the repository's libyaml reader.
+/// Follows symlinks just like `config.load_config` and never silently falls back on error.
 pub fn load_memory_config(config_path: str) -> Result<MemoryConfig, str>
-needs { config.Yaml, std.sys.Env, std.sys.Fs } {
+needs { config.Yaml, agents.profile.Native, std.sys.Env, std.sys.Fs } {
     let file = config.config_path(config_path)
     if file.is_empty() { return .Ok(MemoryConfig {}) }
-    let bytes = std.sys.Fs.read_regular_bounded_nofollow(file, 1024 * 1024) catch { _ => return .Ok(MemoryConfig {}) }
-    let raw = bytes.to_str() catch { _ => return .Ok(MemoryConfig {}) }
-    if raw.trim().is_empty() { return .Ok(MemoryConfig {}) }
-    .Ok(parse_memory_config_yaml(raw))
+    let .Some(raw) = config.read_file(file, !config_path.is_empty())? else { return .Ok(MemoryConfig {}) }
+    let projected = match agents.profile.bundle_yaml("config", raw) {
+        .Ok(doc) => move doc,
+        .Err(e) => return .Err("invalid memory configuration YAML: $e"),
+    }
+    decode_memory_config_json(projected)
+}
+
+test "protection handles non-ASCII UTF-8 text safely without crashing" {
+    let p = new_protection(MemoryConfig { patterns: ["CORP-[0-9]{4}", "(foo|foobar)baz", r"\x41B+", "[[:digit:]]{5}", "(?m)^TOP-SECRET-[0-9]+$", "(?P<id>PROJ-[A-Z]{3})"] }).value()?
+    let r0 = redact(p, "naïve café plain text 日本語 🚀 İstanbul ß")
+    assert r0.hits.is_empty()
+    assert r0.text == "naïve café plain text 日本語 🚀 İstanbul ß"
+
+    let r1 = redact(p, "naïve café CORP-9876 and sk-1234567890abcdef")
+    assert r1.text == "naïve café [redacted] and [redacted]"
+
+    assert redact(p, "x foobarbaz y").text == "x [redacted] y"
+    assert redact(p, "x ABBB y").text == "x [redacted] y"
+    assert redact(p, "pin 12345 ok").text == "pin [redacted] ok"
+    assert redact(p, "line1\nTOP-SECRET-77\nline3").text == "line1\n[redacted]\nline3"
+    assert redact(p, "tag PROJ-XYZ ok").text == "tag [redacted] ok"
+
+    // Unsupported pattern syntax must fail with an error naming the entry.
+    let err = new_protection(MemoryConfig { patterns: [r"\p{Lu}+"] })
+    assert err.is_err()
 }
 
 test "protection redacts built-in secret families and preserves placeholders and UID:GID" {

@@ -1,0 +1,1041 @@
+namespace app.memory
+
+// Linear-time Thompson NFA / PikeVM regex engine for owner `memory.secrets.patterns`.
+// Implements the RE2 subset with exact leftmost-first alternation/quantifier semantics,
+// full UTF-8 codepoint stepping, inline/scoped (?imsU), (?P<name>...), \xHH/\x{...},
+// \Q...\E, and all 14 POSIX character classes. Strictly rejects any unsupported RE2
+// construct (such as \p{...} Unicode categories or non-ASCII (?i) folding) at compile
+// time so a pattern is never silently accepted and then matches less than Go's regexp.
+
+priv const MAX_RE_REPEAT: u64 = 1000
+
+priv enum ReClassAtom {
+    Single { ch: u32 },
+    Range { lo: u32, hi: u32 },
+    Digit,
+    NotDigit,
+    Word,
+    NotWord,
+    Space,
+    NotSpace,
+    Posix { id: u8, neg: bool },
+}
+
+// POSIX class IDs:
+// 1=alnum, 2=alpha, 3=ascii, 4=blank, 5=cntrl, 6=digit, 7=graph,
+// 8=lower, 9=print, 10=punct, 11=space, 12=upper, 13=word, 14=xdigit
+
+priv enum ReInst {
+    Lit { ch: u32, nocase: bool },
+    Any { dotall: bool },
+    Class { items: Vec<ReClassAtom>, neg: bool, nocase: bool },
+    AnchorStart { multiline: bool },
+    AnchorEnd { multiline: bool },
+    AnchorTextStart,
+    AnchorTextEnd,
+    WordBound { neg: bool },
+    Split { a: u64, b: u64 },
+    Jmp { to: u64 },
+    Match,
+}
+
+pub struct CompiledRegex {
+    priv insts: Vec<ReInst>,
+}
+
+@derive(Copy)
+priv struct ReFlags {
+    nocase: bool = false,
+    multiline: bool = false,
+    dotall: bool = false,
+    ungreedy: bool = false,
+}
+
+priv struct ReParser {
+    src: str,
+    pos: u64 = 0,
+    flags: ReFlags = ReFlags {},
+    insts: Vec<ReInst> = [],
+}
+
+// ── UTF-8 helpers ─────────────────────────────────────────────────────────────
+
+pub fn utf8_char_len(first_byte: u8) -> u64 {
+    if first_byte < 0x80u8 { 1 }
+    else if first_byte < 0xE0u8 { 2 }
+    else if first_byte < 0xF0u8 { 3 }
+    else { 4 }
+}
+
+pub fn decode_utf8_at(s: str, pos: u64) -> (u32, u64) {
+    let b0 = s.byte(pos)
+    if b0 < 0x80u8 {
+        return (b0.to_u32(), 1)
+    }
+    if b0 < 0xE0u8 && pos + 1 < s.len() {
+        let b1 = s.byte(pos + 1)
+        let cp = (((b0 & 0x1Fu8).to_u32()) << 6) | ((b1 & 0x3Fu8).to_u32())
+        return (cp, 2)
+    }
+    if b0 < 0xF0u8 && pos + 2 < s.len() {
+        let b1 = s.byte(pos + 1)
+        let b2 = s.byte(pos + 2)
+        let cp = (((b0 & 0x0Fu8).to_u32()) << 12) | (((b1 & 0x3Fu8).to_u32()) << 6) | ((b2 & 0x3Fu8).to_u32())
+        return (cp, 3)
+    }
+    if pos + 3 < s.len() {
+        let b1 = s.byte(pos + 1)
+        let b2 = s.byte(pos + 2)
+        let b3 = s.byte(pos + 3)
+        let cp = (((b0 & 0x07u8).to_u32()) << 18) | (((b1 & 0x3Fu8).to_u32()) << 12) | (((b2 & 0x3Fu8).to_u32()) << 6) | ((b3 & 0x3Fu8).to_u32())
+        return (cp, 4)
+    }
+    (b0.to_u32(), 1)
+}
+
+priv fn ascii_fold_cp(cp: u32) -> u32 {
+    if cp >= 65 && cp <= 90 { cp + 32 } else { cp }
+}
+
+priv fn is_ascii_word_cp(cp: u32) -> bool {
+    (cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || cp == 95
+}
+
+priv fn is_ascii_space_cp(cp: u32) -> bool {
+    cp == 9 || cp == 10 || cp == 12 || cp == 13 || cp == 32
+}
+
+priv fn is_ascii_punct_cp(cp: u32) -> bool {
+    (cp >= 33 && cp <= 47) || (cp >= 58 && cp <= 64) || (cp >= 91 && cp <= 96) || (cp >= 123 && cp <= 126)
+}
+
+priv fn match_posix_id(id: u8, cp: u32) -> bool {
+    match id {
+        1u8 => (cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122), // alnum
+        2u8 => (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122), // alpha
+        3u8 => cp <= 127, // ascii
+        4u8 => cp == 9 || cp == 32, // blank
+        5u8 => cp <= 31 || cp == 127, // cntrl
+        6u8 => cp >= 48 && cp <= 57, // digit
+        7u8 => cp >= 33 && cp <= 126, // graph
+        8u8 => cp >= 97 && cp <= 122, // lower
+        9u8 => cp >= 32 && cp <= 126, // print
+        10u8 => is_ascii_punct_cp(cp), // punct
+        11u8 => cp == 9 || cp == 10 || cp == 11 || cp == 12 || cp == 13 || cp == 32, // space
+        12u8 => cp >= 65 && cp <= 90, // upper
+        13u8 => is_ascii_word_cp(cp), // word
+        14u8 => (cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 70) || (cp >= 97 && cp <= 102), // xdigit
+        _ => false,
+    }
+}
+
+priv fn lookup_posix_class(name: str) -> Option<u8> {
+    match name {
+        "alnum" => .Some(1u8),
+        "alpha" => .Some(2u8),
+        "ascii" => .Some(3u8),
+        "blank" => .Some(4u8),
+        "cntrl" => .Some(5u8),
+        "digit" => .Some(6u8),
+        "graph" => .Some(7u8),
+        "lower" => .Some(8u8),
+        "print" => .Some(9u8),
+        "punct" => .Some(10u8),
+        "space" => .Some(11u8),
+        "upper" => .Some(12u8),
+        "word" => .Some(13u8),
+        "xdigit" => .Some(14u8),
+        _ => .None,
+    }
+}
+
+priv fn hex_val(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' { .Some((b - '0').to_u32()) }
+    else if b >= 'a' && b <= 'f' { .Some((b - 'a' + 10u8).to_u32()) }
+    else if b >= 'A' && b <= 'F' { .Some((b - 'A' + 10u8).to_u32()) }
+    else { .None }
+}
+
+// ── Parser & Compiler ─────────────────────────────────────────────────────────
+
+// A compiled fragment is a contiguous range [start, end) inside `p.insts`
+// whose entry is `start` and whose fall-through exit is `end`.
+@derive(Copy)
+priv struct ReFrag {
+    start: u64,
+    end: u64,
+}
+
+priv fn ReParser.emit(mut p: ReParser, inst: ReInst) -> u64 {
+    let idx = p.insts.len()
+    p.insts.push(inst.clone())
+    idx
+}
+
+priv fn ReParser.clone_frag(mut p: ReParser, frag: ReFrag) -> ReFrag {
+    let new_start = p.insts.len()
+    let delta: i64 = new_start.to_i64() - frag.start.to_i64()
+    for i in frag.start..frag.end {
+        let cloned = match p.insts[i] {
+            .Lit { ch, nocase } => ReInst.Lit { ch, nocase },
+            .Any { dotall } => ReInst.Any { dotall },
+            .Class { items, neg, nocase } => ReInst.Class { items: items.clone(), neg, nocase },
+            .AnchorStart { multiline } => ReInst.AnchorStart { multiline },
+            .AnchorEnd { multiline } => ReInst.AnchorEnd { multiline },
+            .AnchorTextStart => ReInst.AnchorTextStart,
+            .AnchorTextEnd => ReInst.AnchorTextEnd,
+            .WordBound { neg } => ReInst.WordBound { neg },
+            .Split { a, b } => ReInst.Split {
+                a: (a.to_i64() + delta).to_u64(),
+                b: (b.to_i64() + delta).to_u64(),
+            },
+            .Jmp { to } => ReInst.Jmp { to: (to.to_i64() + delta).to_u64() },
+            .Match => ReInst.Match,
+        }
+        p.insts.push(move cloned)
+    }
+    ReFrag { start: new_start, end: p.insts.len() }
+}
+
+priv fn ReParser.parse_escape_char(mut p: ReParser, in_class: bool) -> Result<u32, str> {
+    if p.pos >= p.src.len() { return .Err("trailing backslash") }
+    let b = p.src.byte(p.pos)
+    match b {
+        'a' => { p.pos += 1; .Ok(7u32) },
+        'f' => { p.pos += 1; .Ok(12u32) },
+        'n' => { p.pos += 1; .Ok(10u32) },
+        'r' => { p.pos += 1; .Ok(13u32) },
+        't' => { p.pos += 1; .Ok(9u32) },
+        'v' => { p.pos += 1; .Ok(11u32) },
+        'x' => {
+            p.pos += 1
+            if p.pos < p.src.len() && p.src.byte(p.pos) == '{' {
+                p.pos += 1
+                let val: u32 = 0
+                let digits: u64 = 0
+                while p.pos < p.src.len() && p.src.byte(p.pos) != '}' {
+                    let .Some(h) = hex_val(p.src.byte(p.pos)) else {
+                        return .Err("invalid hex escape \\x{...}")
+                    }
+                    if digits >= 8 { return .Err("hex escape out of range") }
+                    val = (val << 4) | h
+                    digits += 1
+                    p.pos += 1
+                }
+                if p.pos >= p.src.len() || p.src.byte(p.pos) != '}' || digits == 0 {
+                    return .Err("unterminated hex escape \\x{...}")
+                }
+                p.pos += 1
+                if val > 0x10FFFFu32 || (val >= 0xD800u32 && val <= 0xDFFFu32) {
+                    return .Err("invalid Unicode codepoint in \\x{...}")
+                }
+                .Ok(val)
+            } else {
+                if p.pos + 2 > p.src.len() { return .Err("incomplete hex escape \\xHH") }
+                let .Some(h1) = hex_val(p.src.byte(p.pos)) else { return .Err("invalid hex escape \\xHH") }
+                let .Some(h2) = hex_val(p.src.byte(p.pos + 1)) else { return .Err("invalid hex escape \\xHH") }
+                p.pos += 2
+                .Ok((h1 << 4) | h2)
+            }
+        },
+        '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' => {
+            // Go RE2 supports up to 3 octal digits \0..\377 (no backreferences!).
+            if !in_class && b != '0' && (p.pos + 1 >= p.src.len() || p.src.byte(p.pos + 1) < '0' || p.src.byte(p.pos + 1) > '7') {
+                return .Err("unsupported escape sequence \\${p.src[p.pos..(p.pos + 1)]}")
+            }
+            let val: u32 = 0
+            let count: u64 = 0
+            while count < 3 && p.pos < p.src.len() {
+                let d = p.src.byte(p.pos)
+                if d < '0' || d > '7' { break }
+                let next = (val << 3) | (d - '0').to_u32()
+                if next > 255u32 { break }
+                val = next
+                count += 1
+                p.pos += 1
+            }
+            .Ok(val)
+        },
+        'p' | 'P' => .Err("unsupported Unicode property escape \\p/\\P"),
+        _ => {
+            if std.text.is_ascii_alnum(b) {
+                return .Err("unsupported regex escape \\${p.src[p.pos..(p.pos + 1)]}")
+            }
+            let (cp, clen) = decode_utf8_at(p.src, p.pos)
+            p.pos += clen
+            .Ok(cp)
+        },
+    }
+}
+
+priv fn check_nocase_cp(cp: u32, nocase: bool) -> Result<(), str> {
+    if nocase && cp > 127u32 {
+        return .Err("unsupported case-insensitive non-ASCII character")
+    }
+    .Ok(())
+}
+
+priv fn ReParser.parse_class(mut p: ReParser) -> Result<ReFrag, str> {
+    // Opening '[' already consumed.
+    let neg = false
+    if p.pos < p.src.len() && p.src.byte(p.pos) == '^' {
+        neg = true
+        p.pos += 1
+    }
+    let items: Vec<ReClassAtom> = []
+    let first = true
+    let closed = false
+    while p.pos < p.src.len() {
+        let b = p.src.byte(p.pos)
+        if !first && b == ']' {
+            p.pos += 1
+            closed = true
+            break
+        }
+        first = false
+        // POSIX character class `[:name:]` or `[:^name:]`
+        if b == '[' && p.pos + 1 < p.src.len() && p.src.byte(p.pos + 1) == ':' {
+            let close_pos: u64 = 0
+            let k = p.pos + 2
+            while k + 1 < p.src.len() {
+                if p.src.byte(k) == ':' && p.src.byte(k + 1) == ']' {
+                    close_pos = k
+                    break
+                }
+                k += 1
+            }
+            if close_pos == 0 {
+                return .Err("unterminated POSIX character class")
+            }
+            let cname = p.src[(p.pos + 2)..close_pos]
+            let pneg = false
+            if cname.starts_with("^") {
+                pneg = true
+                cname = cname[1..]
+            }
+            let .Some(pid) = lookup_posix_class(cname) else {
+                return .Err("unknown POSIX character class [:$cname:]")
+            }
+            items.push(ReClassAtom.Posix { id: pid, neg: pneg })
+            p.pos = close_pos + 2
+            continue
+        }
+        // Class escape (`\d`, `\w`, `\s`, etc. or single escaped char)
+        if b == '\\' {
+            p.pos += 1
+            if p.pos >= p.src.len() { return .Err("trailing backslash in character class") }
+            let eb = p.src.byte(p.pos)
+            match eb {
+                'd' => { p.pos += 1; items.push(ReClassAtom.Digit); continue },
+                'D' => { p.pos += 1; items.push(ReClassAtom.NotDigit); continue },
+                'w' => { p.pos += 1; items.push(ReClassAtom.Word); continue },
+                'W' => { p.pos += 1; items.push(ReClassAtom.NotWord); continue },
+                's' => { p.pos += 1; items.push(ReClassAtom.Space); continue },
+                'S' => { p.pos += 1; items.push(ReClassAtom.NotSpace); continue },
+                _ => {},
+            }
+            let lo = p.parse_escape_char(true)?
+            let _ = check_nocase_cp(lo, p.flags.nocase)?
+            if p.pos + 1 < p.src.len() && p.src.byte(p.pos) == '-' && p.src.byte(p.pos + 1) != ']' {
+                p.pos += 1
+                let hi = p.parse_class_endpoint()?
+                let _ = check_nocase_cp(hi, p.flags.nocase)?
+                if hi < lo { return .Err("invalid character class range") }
+                items.push(ReClassAtom.Range { lo, hi })
+            } else {
+                items.push(ReClassAtom.Single { ch: lo })
+            }
+            continue
+        }
+        let (lo, clen) = decode_utf8_at(p.src, p.pos)
+        p.pos += clen
+        let _ = check_nocase_cp(lo, p.flags.nocase)?
+        if p.pos + 1 < p.src.len() && p.src.byte(p.pos) == '-' && p.src.byte(p.pos + 1) != ']' {
+            p.pos += 1
+            let hi = p.parse_class_endpoint()?
+            let _ = check_nocase_cp(hi, p.flags.nocase)?
+            if hi < lo { return .Err("invalid character class range") }
+            items.push(ReClassAtom.Range { lo, hi })
+        } else {
+            items.push(ReClassAtom.Single { ch: lo })
+        }
+    }
+    if !closed { return .Err("unclosed character class '['") }
+    let idx = p.emit(ReInst.Class { items: move items, neg, nocase: p.flags.nocase })
+    .Ok(ReFrag { start: idx, end: idx + 1 })
+}
+
+priv fn ReParser.parse_class_endpoint(mut p: ReParser) -> Result<u32, str> {
+    if p.pos >= p.src.len() { return .Err("unclosed character class range") }
+    if p.src.byte(p.pos) == '\\' {
+        p.pos += 1
+        if p.pos >= p.src.len() { return .Err("trailing backslash in character class range") }
+        let eb = p.src.byte(p.pos)
+        if eb == 'd' || eb == 'D' || eb == 'w' || eb == 'W' || eb == 's' || eb == 'S' {
+            return .Err("character class shorthand cannot be a range endpoint")
+        }
+        return p.parse_escape_char(true)
+    }
+    let (cp, clen) = decode_utf8_at(p.src, p.pos)
+    p.pos += clen
+    .Ok(cp)
+}
+
+priv fn ReParser.parse_group_header(mut p: ReParser) -> Result<(bool, ReFlags), str> {
+    // Called right after consuming "(?"
+    let saved = p.flags
+    let next = p.flags
+    // Named capture (?P<name>...)
+    if p.pos < p.src.len() && p.src.byte(p.pos) == 'P' {
+        p.pos += 1
+        if p.pos >= p.src.len() || p.src.byte(p.pos) != '<' {
+            return .Err("invalid named group (?P...)")
+        }
+        p.pos += 1
+        let name_start = p.pos
+        while p.pos < p.src.len() && p.src.byte(p.pos) != '>' {
+            let b = p.src.byte(p.pos)
+            if !std.text.is_ascii_alnum(b) && b != '_' {
+                return .Err("invalid named group character")
+            }
+            p.pos += 1
+        }
+        if p.pos >= p.src.len() || p.pos == name_start {
+            return .Err("invalid named group (?P<name>...)")
+        }
+        p.pos += 1 // consume '>'
+        return .Ok((false, saved))
+    }
+    // Non-capturing (?:...) or flags (?imsU-imsU) or (?imsU-imsU:...)
+    let clearing = false
+    let saw_flag = false
+    while p.pos < p.src.len() {
+        let b = p.src.byte(p.pos)
+        match b {
+            'i' => { next.nocase = !clearing; saw_flag = true; p.pos += 1 },
+            'm' => { next.multiline = !clearing; saw_flag = true; p.pos += 1 },
+            's' => { next.dotall = !clearing; saw_flag = true; p.pos += 1 },
+            'U' => { next.ungreedy = !clearing; saw_flag = true; p.pos += 1 },
+            '-' => {
+                if clearing { return .Err("duplicate '-' in regex flags") }
+                clearing = true
+                p.pos += 1
+            },
+            ':' => {
+                p.pos += 1
+                p.flags = next
+                return .Ok((false, saved))
+            },
+            ')' => {
+                if !saw_flag { return .Err("empty flag group (?)") }
+                p.pos += 1
+                p.flags = next
+                return .Ok((true, saved))
+            },
+            _ => return .Err("unsupported regex group syntax (?${p.src[p.pos..(p.pos + 1)]}...)"),
+        }
+    }
+    .Err("unterminated (?...) group")
+}
+
+priv fn ReParser.parse_atom(mut p: ReParser) -> Result<Option<ReFrag>, str> {
+    if p.pos >= p.src.len() { return .Ok(.None) }
+    let b = p.src.byte(p.pos)
+    match b {
+        '|' | ')' => return .Ok(.None),
+        '*' | '+' | '?' => return .Err("unexpected quantifier '${p.src[p.pos..(p.pos + 1)]}'"),
+        '^' => {
+            p.pos += 1
+            let idx = p.emit(ReInst.AnchorStart { multiline: p.flags.multiline })
+            return .Ok(.Some(ReFrag { start: idx, end: idx + 1 }))
+        },
+        '$' => {
+            p.pos += 1
+            let idx = p.emit(ReInst.AnchorEnd { multiline: p.flags.multiline })
+            return .Ok(.Some(ReFrag { start: idx, end: idx + 1 }))
+        },
+        '.' => {
+            p.pos += 1
+            let idx = p.emit(ReInst.Any { dotall: p.flags.dotall })
+            return .Ok(.Some(ReFrag { start: idx, end: idx + 1 }))
+        },
+        '[' => {
+            p.pos += 1
+            let frag = p.parse_class()?
+            return .Ok(.Some(frag))
+        },
+        '(' => {
+            p.pos += 1
+            let saved = p.flags
+            if p.pos < p.src.len() && p.src.byte(p.pos) == '?' {
+                p.pos += 1
+                let (flags_only, prev_flags) = p.parse_group_header()?
+                if flags_only {
+                    // Pure inline flag change `(?i)` produces an empty zero-width fragment.
+                    let here = p.insts.len()
+                    return .Ok(.Some(ReFrag { start: here, end: here }))
+                }
+                saved = prev_flags
+            }
+            let inner = p.parse_alt()?
+            p.flags = saved
+            if p.pos >= p.src.len() || p.src.byte(p.pos) != ')' {
+                return .Err("unclosed '(' group")
+            }
+            p.pos += 1
+            return .Ok(.Some(inner))
+        },
+        '\\' => {
+            p.pos += 1
+            if p.pos >= p.src.len() { return .Err("trailing backslash") }
+            let eb = p.src.byte(p.pos)
+            match eb {
+                'Q' => {
+                    // Literal quote `\Q...\E`
+                    p.pos += 1
+                    let start = p.insts.len()
+                    while p.pos < p.src.len() {
+                        if p.src.byte(p.pos) == '\\' && p.pos + 1 < p.src.len() && p.src.byte(p.pos + 1) == 'E' {
+                            p.pos += 2
+                            break
+                        }
+                        let (cp, clen) = decode_utf8_at(p.src, p.pos)
+                        let _ = check_nocase_cp(cp, p.flags.nocase)?
+                        p.pos += clen
+                        let _ = p.emit(ReInst.Lit { ch: cp, nocase: p.flags.nocase })
+                    }
+                    return .Ok(.Some(ReFrag { start, end: p.insts.len() }))
+                },
+                'd' => {
+                    p.pos += 1
+                    let idx = p.emit(ReInst.Class { items: [ReClassAtom.Digit], neg: false, nocase: false })
+                    return .Ok(.Some(ReFrag { start: idx, end: idx + 1 }))
+                },
+                'D' => {
+                    p.pos += 1
+                    let idx = p.emit(ReInst.Class { items: [ReClassAtom.NotDigit], neg: false, nocase: false })
+                    return .Ok(.Some(ReFrag { start: idx, end: idx + 1 }))
+                },
+                'w' => {
+                    p.pos += 1
+                    let idx = p.emit(ReInst.Class { items: [ReClassAtom.Word], neg: false, nocase: false })
+                    return .Ok(.Some(ReFrag { start: idx, end: idx + 1 }))
+                },
+                'W' => {
+                    p.pos += 1
+                    let idx = p.emit(ReInst.Class { items: [ReClassAtom.NotWord], neg: false, nocase: false })
+                    return .Ok(.Some(ReFrag { start: idx, end: idx + 1 }))
+                },
+                's' => {
+                    p.pos += 1
+                    let idx = p.emit(ReInst.Class { items: [ReClassAtom.Space], neg: false, nocase: false })
+                    return .Ok(.Some(ReFrag { start: idx, end: idx + 1 }))
+                },
+                'S' => {
+                    p.pos += 1
+                    let idx = p.emit(ReInst.Class { items: [ReClassAtom.NotSpace], neg: false, nocase: false })
+                    return .Ok(.Some(ReFrag { start: idx, end: idx + 1 }))
+                },
+                'b' => {
+                    p.pos += 1
+                    let idx = p.emit(ReInst.WordBound { neg: false })
+                    return .Ok(.Some(ReFrag { start: idx, end: idx + 1 }))
+                },
+                'B' => {
+                    p.pos += 1
+                    let idx = p.emit(ReInst.WordBound { neg: true })
+                    return .Ok(.Some(ReFrag { start: idx, end: idx + 1 }))
+                },
+                'A' => {
+                    p.pos += 1
+                    let idx = p.emit(ReInst.AnchorTextStart)
+                    return .Ok(.Some(ReFrag { start: idx, end: idx + 1 }))
+                },
+                'z' => {
+                    p.pos += 1
+                    let idx = p.emit(ReInst.AnchorTextEnd)
+                    return .Ok(.Some(ReFrag { start: idx, end: idx + 1 }))
+                },
+                _ => {
+                    let cp = p.parse_escape_char(false)?
+                    let _ = check_nocase_cp(cp, p.flags.nocase)?
+                    let idx = p.emit(ReInst.Lit { ch: cp, nocase: p.flags.nocase })
+                    return .Ok(.Some(ReFrag { start: idx, end: idx + 1 }))
+                },
+            }
+        },
+        _ => {
+            let (cp, clen) = decode_utf8_at(p.src, p.pos)
+            let _ = check_nocase_cp(cp, p.flags.nocase)?
+            p.pos += clen
+            let idx = p.emit(ReInst.Lit { ch: cp, nocase: p.flags.nocase })
+            return .Ok(.Some(ReFrag { start: idx, end: idx + 1 }))
+        },
+    }
+}
+
+priv fn ReParser.try_parse_brace_quantifier(mut p: ReParser) -> Result<Option<(u64, u64, bool)>, str> {
+    if p.pos >= p.src.len() || p.src.byte(p.pos) != '{' { return .Ok(.None) }
+    let save = p.pos
+    let k = p.pos + 1
+    if k >= p.src.len() || !std.text.is_ascii_digit(p.src.byte(k)) {
+        return .Ok(.None) // literal '{' in RE2
+    }
+    let min_v: u64 = 0
+    while k < p.src.len() && std.text.is_ascii_digit(p.src.byte(k)) {
+        min_v = min_v * 10 + (p.src.byte(k) - '0').to_u64()
+        if min_v > MAX_RE_REPEAT { return .Err("repeat count exceeds maximum ($MAX_RE_REPEAT)") }
+        k += 1
+    }
+    if k < p.src.len() && p.src.byte(k) == '}' {
+        p.pos = k + 1
+        return .Ok(.Some((min_v, min_v, false)))
+    }
+    if k < p.src.len() && p.src.byte(k) == ',' {
+        k += 1
+        if k < p.src.len() && p.src.byte(k) == '}' {
+            p.pos = k + 1
+            return .Ok(.Some((min_v, 0, true)))
+        }
+        if k < p.src.len() && std.text.is_ascii_digit(p.src.byte(k)) {
+            let max_v: u64 = 0
+            while k < p.src.len() && std.text.is_ascii_digit(p.src.byte(k)) {
+                max_v = max_v * 10 + (p.src.byte(k) - '0').to_u64()
+                if max_v > MAX_RE_REPEAT { return .Err("repeat count exceeds maximum ($MAX_RE_REPEAT)") }
+                k += 1
+            }
+            if k < p.src.len() && p.src.byte(k) == '}' {
+                if max_v < min_v { return .Err("invalid repeat range {$min_v,$max_v}") }
+                p.pos = k + 1
+                return .Ok(.Some((min_v, max_v, false)))
+            }
+        }
+    }
+    p.pos = save
+    .Ok(.None)
+}
+
+priv fn ReParser.apply_quantifier(mut p: ReParser, frag: ReFrag, min_rep: u64, max_rep: u64, unbounded: bool, lazy: bool) -> Result<ReFrag, str> {
+    // Wrap `frag` (which sits at the tail of `p.insts`, [frag.start, frag.end)) according to quantifier.
+    // Note: save a copy of frag's instructions and rewrite from `frag.start` so jumps stay simple.
+    let body_insts: Vec<ReInst> = []
+    for i in frag.start..frag.end {
+        body_insts.push(p.insts[i].clone())
+    }
+    // Truncate p.insts back to frag.start.
+    while p.insts.len() > frag.start {
+        let _ = try p.insts.pop()
+    }
+    let out_start = p.insts.len()
+
+    // Helper: append one copy of body_insts relocated to current end of p.insts.
+    // Emit `min_rep` mandatory copies.
+    for _ in 0..min_rep {
+        let cur = p.insts.len()
+        let delta: i64 = cur.to_i64() - frag.start.to_i64()
+        for inst in body_insts {
+            let reloc = match inst {
+                .Lit { ch, nocase } => ReInst.Lit { ch, nocase },
+                .Any { dotall } => ReInst.Any { dotall },
+                .Class { items, neg, nocase } => ReInst.Class { items: items.clone(), neg, nocase },
+                .AnchorStart { multiline } => ReInst.AnchorStart { multiline },
+                .AnchorEnd { multiline } => ReInst.AnchorEnd { multiline },
+                .AnchorTextStart => ReInst.AnchorTextStart,
+                .AnchorTextEnd => ReInst.AnchorTextEnd,
+                .WordBound { neg } => ReInst.WordBound { neg },
+                .Split { a, b } => ReInst.Split {
+                    a: (a.to_i64() + delta).to_u64(),
+                    b: (b.to_i64() + delta).to_u64(),
+                },
+                .Jmp { to } => ReInst.Jmp { to: (to.to_i64() + delta).to_u64() },
+                .Match => ReInst.Match,
+            }
+            p.insts.push(move reloc)
+        }
+    }
+
+    if unbounded {
+        // Zero-or-more loop: Split(body, exit) [or Split(exit, body) if lazy], body, Jmp(split)
+        let split_pc = p.emit(ReInst.Split { a: 0, b: 0 })
+        let body_start = p.insts.len()
+        let delta: i64 = body_start.to_i64() - frag.start.to_i64()
+        for inst in body_insts {
+            let reloc = match inst {
+                .Lit { ch, nocase } => ReInst.Lit { ch, nocase },
+                .Any { dotall } => ReInst.Any { dotall },
+                .Class { items, neg, nocase } => ReInst.Class { items: items.clone(), neg, nocase },
+                .AnchorStart { multiline } => ReInst.AnchorStart { multiline },
+                .AnchorEnd { multiline } => ReInst.AnchorEnd { multiline },
+                .AnchorTextStart => ReInst.AnchorTextStart,
+                .AnchorTextEnd => ReInst.AnchorTextEnd,
+                .WordBound { neg } => ReInst.WordBound { neg },
+                .Split { a, b } => ReInst.Split {
+                    a: (a.to_i64() + delta).to_u64(),
+                    b: (b.to_i64() + delta).to_u64(),
+                },
+                .Jmp { to } => ReInst.Jmp { to: (to.to_i64() + delta).to_u64() },
+                .Match => ReInst.Match,
+            }
+            p.insts.push(move reloc)
+        }
+        let _ = p.emit(ReInst.Jmp { to: split_pc })
+        let exit_pc = p.insts.len()
+        p.insts[split_pc] = if lazy {
+            ReInst.Split { a: exit_pc, b: body_start }
+        } else {
+            ReInst.Split { a: body_start, b: exit_pc }
+        }
+    } else if max_rep > min_rep {
+        let opt_count = max_rep - min_rep
+        for _ in 0..opt_count {
+            let split_pc = p.emit(ReInst.Split { a: 0, b: 0 })
+            let body_start = p.insts.len()
+            let delta: i64 = body_start.to_i64() - frag.start.to_i64()
+            for inst in body_insts {
+                let reloc = match inst {
+                    .Lit { ch, nocase } => ReInst.Lit { ch, nocase },
+                    .Any { dotall } => ReInst.Any { dotall },
+                    .Class { items, neg, nocase } => ReInst.Class { items: items.clone(), neg, nocase },
+                    .AnchorStart { multiline } => ReInst.AnchorStart { multiline },
+                    .AnchorEnd { multiline } => ReInst.AnchorEnd { multiline },
+                    .AnchorTextStart => ReInst.AnchorTextStart,
+                    .AnchorTextEnd => ReInst.AnchorTextEnd,
+                    .WordBound { neg } => ReInst.WordBound { neg },
+                    .Split { a, b } => ReInst.Split {
+                        a: (a.to_i64() + delta).to_u64(),
+                        b: (b.to_i64() + delta).to_u64(),
+                    },
+                    .Jmp { to } => ReInst.Jmp { to: (to.to_i64() + delta).to_u64() },
+                    .Match => ReInst.Match,
+                }
+                p.insts.push(move reloc)
+            }
+            let exit_pc = p.insts.len()
+            p.insts[split_pc] = if lazy {
+                ReInst.Split { a: exit_pc, b: body_start }
+            } else {
+                ReInst.Split { a: body_start, b: exit_pc }
+            }
+        }
+    }
+    if p.insts.len() > 65536 {
+        return .Err("compiled regex exceeds complexity limit")
+    }
+    .Ok(ReFrag { start: out_start, end: p.insts.len() })
+}
+
+priv fn ReParser.parse_piece(mut p: ReParser) -> Result<Option<ReFrag>, str> {
+    let .Some(atom) = p.parse_atom()? else { return .Ok(.None) }
+    if p.pos < p.src.len() {
+        let b = p.src.byte(p.pos)
+        let has_q = false
+        let min_rep: u64 = 1
+        let max_rep: u64 = 1
+        let unbounded = false
+        if b == '*' {
+            p.pos += 1; has_q = true; min_rep = 0; unbounded = true
+        } else if b == '+' {
+            p.pos += 1; has_q = true; min_rep = 1; unbounded = true
+        } else if b == '?' {
+            p.pos += 1; has_q = true; min_rep = 0; max_rep = 1; unbounded = false
+        } else if b == '{' {
+            if p.try_parse_brace_quantifier()? is .Some((mn, mx, unb)) {
+                has_q = true; min_rep = mn; max_rep = mx; unbounded = unb
+            }
+        }
+        if has_q {
+            let lazy = p.flags.ungreedy
+            if p.pos < p.src.len() && p.src.byte(p.pos) == '?' {
+                p.pos += 1
+                lazy = !lazy
+            }
+            let wrapped = p.apply_quantifier(atom, min_rep, max_rep, unbounded, lazy)?
+            return .Ok(.Some(wrapped))
+        }
+    }
+    .Ok(.Some(atom))
+}
+
+priv fn ReParser.parse_seq(mut p: ReParser) -> Result<ReFrag, str> {
+    let start = p.insts.len()
+    loop {
+        let .Some(_) = p.parse_piece()? else { break }
+    }
+    .Ok(ReFrag { start, end: p.insts.len() })
+}
+
+priv fn ReParser.parse_alt(mut p: ReParser) -> Result<ReFrag, str> {
+    let saved_flags = p.flags
+    let branches: Vec<ReFrag> = []
+    let first = p.parse_seq()?
+    branches.push(first)
+    while p.pos < p.src.len() && p.src.byte(p.pos) == '|' {
+        p.pos += 1
+        p.flags = saved_flags
+        let next = p.parse_seq()?
+        branches.push(next)
+    }
+    if branches.len() == 1 {
+        return .Ok(branches[0])
+    }
+    // Rewrite `branches` from `branches[0].start` using a Split/Jmp chain so every
+    // branch enters cleanly and jumps to a common exit.
+    let base = branches[0].start
+    let branch_insts: Vec<Vec<ReInst>> = []
+    let branch_orig_starts: Vec<u64> = []
+    for br in branches {
+        let slice: Vec<ReInst> = []
+        for i in br.start..br.end {
+            slice.push(p.insts[i].clone())
+        }
+        branch_orig_starts.push(br.start)
+        branch_insts.push(move slice)
+    }
+    while p.insts.len() > base {
+        let _ = try p.insts.pop()
+    }
+    let out_start = p.insts.len()
+    let split_pcs: Vec<u64> = []
+    let jmp_pcs: Vec<u64> = []
+    let nb = branch_insts.len()
+    for bi in 0..nb {
+        let is_last = bi + 1 == nb
+        if !is_last {
+            let sp = p.emit(ReInst.Split { a: 0, b: 0 })
+            split_pcs.push(sp)
+        }
+        let b_start = p.insts.len()
+        if !is_last {
+            p.insts[split_pcs[bi]] = ReInst.Split { a: b_start, b: 0 }
+        }
+        let delta: i64 = b_start.to_i64() - branch_orig_starts[bi].to_i64()
+        for inst in branch_insts[bi] {
+            let reloc = match inst {
+                .Lit { ch, nocase } => ReInst.Lit { ch, nocase },
+                .Any { dotall } => ReInst.Any { dotall },
+                .Class { items, neg, nocase } => ReInst.Class { items: items.clone(), neg, nocase },
+                .AnchorStart { multiline } => ReInst.AnchorStart { multiline },
+                .AnchorEnd { multiline } => ReInst.AnchorEnd { multiline },
+                .AnchorTextStart => ReInst.AnchorTextStart,
+                .AnchorTextEnd => ReInst.AnchorTextEnd,
+                .WordBound { neg } => ReInst.WordBound { neg },
+                .Split { a, b } => ReInst.Split {
+                    a: (a.to_i64() + delta).to_u64(),
+                    b: (b.to_i64() + delta).to_u64(),
+                },
+                .Jmp { to } => ReInst.Jmp { to: (to.to_i64() + delta).to_u64() },
+                .Match => ReInst.Match,
+            }
+            p.insts.push(move reloc)
+        }
+        if !is_last {
+            let jp = p.emit(ReInst.Jmp { to: 0 })
+            jmp_pcs.push(jp)
+            let next_pc = p.insts.len()
+            if p.insts[split_pcs[bi]] is .Split { a, .. } {
+                p.insts[split_pcs[bi]] = ReInst.Split { a, b: next_pc }
+            }
+        }
+    }
+    let exit_pc = p.insts.len()
+    for jp in jmp_pcs {
+        p.insts[jp] = ReInst.Jmp { to: exit_pc }
+    }
+    .Ok(ReFrag { start: out_start, end: exit_pc })
+}
+
+pub fn compile_regex(pattern: str) -> Result<CompiledRegex, str> {
+    let parser = ReParser { src: pattern.clone() }
+    let _ = parser.parse_alt()?
+    if parser.pos < parser.src.len() {
+        return .Err("unexpected ')' or trailing syntax at byte ${parser.pos}")
+    }
+    let _ = parser.emit(ReInst.Match)
+    .Ok(CompiledRegex { insts: move parser.insts })
+}
+
+// ── Thompson NFA / PikeVM execution ───────────────────────────────────────────
+
+priv fn class_matches(items: [ReClassAtom], neg: bool, nocase: bool, cp: u32) -> bool {
+    let matched = false
+    let cmp_cp = if nocase { ascii_fold_cp(cp) } else { cp }
+    for item in items {
+        let hit = match item {
+            .Single { ch } => {
+                let target = if nocase { ascii_fold_cp(ch) } else { ch }
+                cmp_cp == target
+            },
+            .Range { lo, hi } => {
+                if nocase {
+                    let c_lo = cp >= lo && cp <= hi
+                    let f = ascii_fold_cp(cp)
+                    let u = if f >= 97 && f <= 122 { f - 32 } else { f }
+                    c_lo || (f >= lo && f <= hi) || (u >= lo && u <= hi)
+                } else {
+                    cp >= lo && cp <= hi
+                }
+            },
+            .Digit => cp >= 48 && cp <= 57,
+            .NotDigit => !(cp >= 48 && cp <= 57),
+            .Word => is_ascii_word_cp(cp),
+            .NotWord => !is_ascii_word_cp(cp),
+            .Space => is_ascii_space_cp(cp),
+            .NotSpace => !is_ascii_space_cp(cp),
+            .Posix { id, neg: pneg } => {
+                let base = if nocase {
+                    let f = ascii_fold_cp(cp)
+                    let u = if f >= 97 && f <= 122 { f - 32 } else { f }
+                    match_posix_id(id, cp) || match_posix_id(id, f) || match_posix_id(id, u)
+                } else {
+                    match_posix_id(id, cp)
+                }
+                if pneg { !base } else { base }
+            },
+        }
+        if hit { matched = true; break }
+    }
+    if neg { !matched } else { matched }
+}
+
+priv fn prev_is_word(text: str, pos: u64) -> bool {
+    if pos == 0 { return false }
+    let b = text.byte(pos - 1)
+    b < 0x80u8 && is_ascii_word_cp(b.to_u32())
+}
+
+priv fn next_is_word(text: str, pos: u64) -> bool {
+    if pos >= text.len() { return false }
+    let b = text.byte(pos)
+    b < 0x80u8 && is_ascii_word_cp(b.to_u32())
+}
+
+priv fn add_thread(
+    insts: [ReInst],
+    text: str,
+    pos: u64,
+    pc: u64,
+    mut list: Vec<u64>,
+    mut gen_marks: Vec<u64>,
+    cur_gen: u64,
+) {
+    if pc >= insts.len() || gen_marks[pc] == cur_gen { return }
+    gen_marks[pc] = cur_gen
+    match insts[pc] {
+        .Jmp { to } => add_thread(insts, text, pos, to, mut list, mut gen_marks, cur_gen),
+        .Split { a, b } => {
+            add_thread(insts, text, pos, a, mut list, mut gen_marks, cur_gen)
+            add_thread(insts, text, pos, b, mut list, mut gen_marks, cur_gen)
+        },
+        .AnchorStart { multiline } => {
+            let ok = pos == 0 || (multiline && text.byte(pos - 1) == '\n')
+            if ok { add_thread(insts, text, pos, pc + 1, mut list, mut gen_marks, cur_gen) }
+        },
+        .AnchorEnd { multiline } => {
+            let ok = pos == text.len() || (multiline && text.byte(pos) == '\n')
+            if ok { add_thread(insts, text, pos, pc + 1, mut list, mut gen_marks, cur_gen) }
+        },
+        .AnchorTextStart => {
+            if pos == 0 { add_thread(insts, text, pos, pc + 1, mut list, mut gen_marks, cur_gen) }
+        },
+        .AnchorTextEnd => {
+            if pos == text.len() { add_thread(insts, text, pos, pc + 1, mut list, mut gen_marks, cur_gen) }
+        },
+        .WordBound { neg } => {
+            let boundary = prev_is_word(text, pos) != next_is_word(text, pos)
+            if boundary != neg { add_thread(insts, text, pos, pc + 1, mut list, mut gen_marks, cur_gen) }
+        },
+        _ => list.push(pc),
+    }
+}
+
+/// Finds the leftmost-first match end starting at exact byte offset `start_pos` (must be a UTF-8 boundary).
+pub fn regex_match_at(re: CompiledRegex, text: str, start_pos: u64) -> Option<u64> {
+    let n = re.insts.len()
+    let gen_marks = Vec.filled(n, 0u64)
+    let cur: Vec<u64> = []
+    let next: Vec<u64> = []
+    let cur_gen: u64 = 1
+    add_thread(re.insts.view_of(), text, start_pos, 0, mut cur, mut gen_marks, cur_gen)
+
+    let matched = false
+    let match_end: u64 = start_pos
+    let pos = start_pos
+
+    loop {
+        if cur.is_empty() { break }
+        // Advance one UTF-8 character if not at EOF.
+        let at_eof = pos >= text.len()
+        let cp: u32 = 0
+        let clen: u64 = 0
+        if !at_eof {
+            let pair = decode_utf8_at(text, pos)
+            cp = pair.0
+            clen = pair.1
+        }
+        cur_gen += 1
+        next.clear()
+        for pc in cur {
+            match re.insts[pc] {
+                .Match => {
+                    matched = true
+                    match_end = pos
+                    // Leftmost-first: lower-priority threads at this or later steps cannot override this match.
+                    break
+                },
+                .Lit { ch, nocase } => {
+                    if !at_eof {
+                        let ok = if nocase { ascii_fold_cp(cp) == ascii_fold_cp(ch) } else { cp == ch }
+                        if ok {
+                            add_thread(re.insts.view_of(), text, pos + clen, pc + 1, mut next, mut gen_marks, cur_gen)
+                        }
+                    }
+                },
+                .Any { dotall } => {
+                    if !at_eof && (dotall || cp != 10u32) {
+                        add_thread(re.insts.view_of(), text, pos + clen, pc + 1, mut next, mut gen_marks, cur_gen)
+                    }
+                },
+                .Class { items, neg, nocase } => {
+                    if !at_eof && class_matches(items.view_of(), neg, nocase, cp) {
+                        add_thread(re.insts.view_of(), text, pos + clen, pc + 1, mut next, mut gen_marks, cur_gen)
+                    }
+                },
+                _ => {},
+            }
+        }
+        if at_eof { break }
+        pos += clen
+        cur.clear()
+        for pc in next { cur.push(pc) }
+    }
+
+    if matched { .Some(match_end) } else { .None }
+}
+
+pub fn regex_matches_empty(re: CompiledRegex) -> bool {
+    regex_match_at(re, "", 0).is_some()
+}
+
+test "regex NFA handles alternation backtracking, hex escapes, POSIX classes, (?m), (?P<name>), and UTF-8" {
+    let r1 = compile_regex("(foo|foobar)baz").ok() ?? { assert false; return }
+    assert regex_match_at(r1, "foobarbaz", 0) == .Some(9)
+
+    let r2 = compile_regex(r"\x41B+").ok() ?? { assert false; return }
+    assert regex_match_at(r2, "ABBB", 0) == .Some(4)
+
+    let r3 = compile_regex("[[:digit:]]{5}").ok() ?? { assert false; return }
+    assert regex_match_at(r3, "12345x", 0) == .Some(5)
+
+    let r4 = compile_regex("(?m)^SECRET-[0-9]+$").ok() ?? { assert false; return }
+    assert regex_match_at(r4, "ok\nSECRET-42\nend", 3) == .Some(12)
+
+    let r5 = compile_regex("(?P<tok>CORP-[0-9]{4})").ok() ?? { assert false; return }
+    assert regex_match_at(r5, "CORP-9876", 0) == .Some(9)
+
+    // Unsupported Unicode property escape must be refused, not silently weakened.
+    assert compile_regex(r"\p{Lu}+").is_err()
+
+    // Non-ASCII UTF-8 text must never crash.
+    let r6 = compile_regex("CORP-[0-9]{4}").ok() ?? { assert false; return }
+    assert regex_match_at(r6, "naïve café CORP-9876", 0).is_none()
+}

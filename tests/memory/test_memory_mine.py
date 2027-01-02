@@ -412,9 +412,201 @@ def test_evidence_windows_budgets_and_filtering(binary):
             mc.close()
 
 
+def test_utf8_and_detector_matrix(binary):
+    """Non-ASCII text must never crash, and built-in detectors must redact every secret family before provider calls."""
+    samples = [
+        ("utf8-plain", "naïve café plain text 日本語 🚀 İstanbul ß", "naïve café plain text 日本語 🚀 İstanbul ß"),
+        ("utf8-with-key", "naïve café token sk-1234567890abcdef fin", "naïve café token [redacted] fin"),
+        ("ghp-key", "token ghp_abcdefgh12345678 ok", "token [redacted] ok"),
+        ("aws-key", "aws AKIAIOSFODNN7EXAMPLE ok", "aws [redacted] ok"),
+        ("slack-key", "slack xoxb-1234567890-abcdef ok", "slack [redacted] ok"),
+        ("gitlab-key", "gl glpat-abcdefgh12345678 ok", "gl [redacted] ok"),
+        ("google-key", "g AIzaSyA1234567890123456789012345 ok", "g [redacted] ok"),
+        ("pem-key", "-----BEGIN RSA PRIVATE KEY-----\nabc123\n-----END RSA PRIVATE KEY-----", "[redacted]"),
+        ("auth-hdr", "Authorization: Bearer super_secret_token_value", "Authorization: [redacted]"),
+        ("cookie-hdr", "Cookie: session=abc123secret", "Cookie: [redacted]"),
+        ("curl-cookie", "curl -b sid=secretcookie https://example.com", "curl -b [redacted] https://example.com"),
+        ("curl-user", "curl -u alice:s3cr3t https://example.com", "curl -u [redacted] https://example.com"),
+        ("cli-user-ok", "docker run --user 1000:1000 alpine", "docker run --user 1000:1000 alpine"),
+        ("cli-user-secret", "cli --user bob:mysecretpass run", "cli --user [redacted] run"),
+        ("url-userinfo", "postgres://alice:s3cr3t@db.local:5432/app", "postgres://[redacted]@db.local:5432/app"),
+        ("url-param", "https://api.example.com/v1?api_key=mysecret123&x=1", "https://api.example.com/v1?api_key=[redacted]&x=1"),
+        ("named-cred", "api_key = top_secret_val_99", "api_key = [redacted]"),
+        ("named-placeholder", "password: [redacted]", "password: [redacted]"),
+        ("bearer-raw", "use Bearer AbCdEfGhIjKlMnOpQrStUvWxYz", "use Bearer [redacted]"),
+    ]
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        sess_db = root / 'sessions.db'
+        mem_db = root / 'memory.db'
+        cfg = root / 'cfg' / 'term-llm' / 'config.yaml'
+
+        conn = make_sessions_db(sess_db)
+        msgs = []
+        for idx, (tag, raw, _) in enumerate(samples):
+            msgs.append({'role': 'user', 'text': f"CASE[{tag}] {raw}", 'sequence': idx,
+                         'created_at': f'2026-06-06T12:00:{idx:02d}Z'})
+        add_session(conn, 'sess-matrix', 20, agent='alpha', updated_at='2026-06-06T12:05:00Z', messages=msgs)
+        conn.close()
+
+        with FakeProvider(lambda idx, body: {'content': 'done'}) as prov:
+            write_config(cfg, prov.base_url)
+            res = run_cli(binary, root, cfg, mem_db, sess_db)
+            assert len(prov.requests) == 1, len(prov.requests)
+            prompt = prov.requests[0]['messages'][1]['content']
+            arr_start = prompt.index('[\n')
+            arr_end = prompt.index('\n]\n', arr_start) + 2
+            transcript = json.loads(prompt[arr_start:arr_end])
+            texts = [entry['text'] for entry in transcript]
+            for tag, _, expected in samples:
+                needle = f"CASE[{tag}] {expected}"
+                assert needle in texts, f"mismatch for {tag}: wanted {needle!r} in:\n{texts}"
+
+
+def test_yaml_config_shapes_symlinks_and_custom_regex(binary):
+    """Flow YAML, quoted keys, multi-line lists, symlinks, wrong-type refusal, and RE2 custom patterns."""
+    # 1. Symlinked config.yaml with flow YAML + multi-line bracket list + quoted keys + RE2 patterns.
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        sess_db = root / 'sessions.db'
+        mem_db = root / 'memory.db'
+        dotfiles = root / 'dotfiles'
+        dotfiles.mkdir()
+        real_cfg = dotfiles / 'real-config.yaml'
+        cfg_dir = root / 'cfg' / 'term-llm'
+        cfg_dir.mkdir(parents=True)
+        cfg_link = cfg_dir / 'config.yaml'
+
+        conn = make_sessions_db(sess_db)
+        add_session(conn, 'sess-re', 21, agent='alpha', updated_at='2026-06-06T13:00:00Z', messages=[
+            {'role': 'user', 'text': 'R1=CORP-9876 R2=foobarbaz R3=ABBB R4=12345 R5=\nTOP-SECRET-42\nR6=PROJ-XYZ'},
+        ])
+        conn.close()
+
+        with FakeProvider(lambda idx, body: {'content': 'done'}) as prov:
+            # First test flow map YAML through symlink.
+            real_cfg.write_text(
+                f"default_provider: fixture\n"
+                f"providers:\n"
+                f"  fixture:\n"
+                f"    type: openai_compatible\n"
+                f"    base_url: {prov.base_url}\n"
+                f"    api_key: dummy-key\n"
+                f"    model: fixture-model\n"
+                f"sessions:\n"
+                f"  enabled: true\n"
+                f'memory: {{secrets: {{patterns: ["CORP-[0-9]{{4}}"]}}}}\n',
+                encoding='utf-8',
+            )
+            os.symlink(real_cfg, cfg_link)
+            run_cli(binary, root, cfg_link, mem_db, sess_db, '--dry-run')
+            assert len(prov.requests) == 1
+            p0 = prov.requests[0]['messages'][1]['content']
+            assert 'CORP-9876' not in p0 and 'R1=[redacted]' in p0, p0
+
+            # Now test quoted keys + multi-line bracket list + all tricky RE2 patterns.
+            real_cfg.write_text(
+                f"default_provider: fixture\n"
+                f"providers:\n"
+                f"  fixture:\n"
+                f"    type: openai_compatible\n"
+                f"    base_url: {prov.base_url}\n"
+                f"    api_key: dummy-key\n"
+                f"    model: fixture-model\n"
+                f"sessions:\n"
+                f"  enabled: true\n"
+                f'"memory":\n'
+                f'  "secrets":\n'
+                f'    "patterns": [\n'
+                f'      "CORP-[0-9]{{4}}",\n'
+                f'      "(foo|foobar)baz",\n'
+                f'      "\\\\x41B+",\n'
+                f'      "[[:digit:]]{{5}}",\n'
+                f'      "(?m)^TOP-SECRET-[0-9]+$",\n'
+                f'      "(?P<tok>PROJ-[A-Z]{{3}})"\n'
+                f'    ]\n',
+                encoding='utf-8',
+            )
+            run_cli(binary, root, cfg_link, mem_db, sess_db, '--dry-run')
+            assert len(prov.requests) == 2
+            p1 = prov.requests[1]['messages'][1]['content']
+            for leaked in ['CORP-9876', 'foobarbaz', 'ABBB', '12345', 'TOP-SECRET-42', 'PROJ-XYZ']:
+                assert leaked not in p1, f"{leaked!r} was not redacted:\n{p1}"
+            for expected in ['R1=[redacted]', 'R2=[redacted]', 'R3=[redacted]', 'R4=[redacted]', 'R6=[redacted]']:
+                assert expected in p1, f"missing {expected!r} in:\n{p1}"
+
+            # Wrong type for patterns (scalar instead of list) must refuse to start before any provider call.
+            real_cfg.write_text(
+                f"default_provider: fixture\n"
+                f"providers:\n"
+                f"  fixture:\n"
+                f"    type: openai_compatible\n"
+                f"    base_url: {prov.base_url}\n"
+                f"    api_key: dummy-key\n"
+                f"    model: fixture-model\n"
+                f"memory:\n"
+                f"  secrets:\n"
+                f'    patterns: "CORP-[0-9]{{4}}"\n',
+                encoding='utf-8',
+            )
+            bad = run_cli(binary, root, cfg_link, mem_db, sess_db, '--dry-run', ok=False)
+            assert len(prov.requests) == 2, "wrong-type patterns must not call provider"
+
+
+def test_blood_strict_refusals_and_embed_warning(binary):
+    """On Blood, unsupported \\p{Lu}+, --insights, and --embed-provider refuse before any provider call; default --embed warns."""
+    if 'term-llm-go' in Path(binary).name:
+        return
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        sess_db = root / 'sessions.db'
+        mem_db = root / 'memory.db'
+        cfg = root / 'cfg' / 'term-llm' / 'config.yaml'
+        conn = make_sessions_db(sess_db)
+        add_session(conn, 'sess-f', 22, agent='alpha', updated_at='2026-06-06T14:00:00Z', messages=[
+            {'role': 'user', 'text': 'hello world'},
+        ])
+        conn.close()
+
+        with FakeProvider(lambda idx, body: {'content': 'done'}) as prov:
+            # 1. Unsupported \p{Lu}+ pattern must be refused with an error naming the entry.
+            write_config(cfg, prov.base_url, 'memory:\n  secrets:\n    patterns:\n      - "\\\\p{Lu}+"\n')
+            bad_pat = run_cli(binary, root, cfg, mem_db, sess_db, '--dry-run', ok=False)
+            assert 'memory.secrets.patterns' in bad_pat.stderr, bad_pat.stderr
+            assert len(prov.requests) == 0
+
+            # 2. --insights fails before any provider call.
+            write_config(cfg, prov.base_url)
+            bad_ins = run_cli(binary, root, cfg, mem_db, sess_db, '--insights', ok=False)
+            assert 'not available' in bad_ins.stderr, bad_ins.stderr
+            assert len(prov.requests) == 0
+
+            # 3. --embed-provider fails before any provider call.
+            bad_emb = run_cli(binary, root, cfg, mem_db, sess_db, '--embed-provider', 'ollama', ok=False)
+            assert 'not available' in bad_emb.stderr, bad_emb.stderr
+            assert len(prov.requests) == 0
+
+            # 4. Default --embed (without --embed=false) warns on stderr that embedding was skipped.
+            env = {
+                'HOME': str(root),
+                'XDG_CONFIG_HOME': str(root / 'cfg'),
+                'XDG_DATA_HOME': str(root / 'data'),
+                'PATH': os.environ.get('PATH', ''),
+            }
+            res = subprocess.run(
+                [binary, 'memory', 'mine', '--db', str(mem_db), '--session-db', str(sess_db)],
+                env=env, cwd=str(root), capture_output=True, text=True, timeout=30,
+            )
+            assert res.returncode == 0, res.stderr
+            assert 'skipping EMBED phase' in res.stderr, res.stderr
+
+
 if __name__ == '__main__':
     binary = str(Path(sys.argv[1]).resolve())
     test_basic_mine_and_dry_run(binary)
     test_protection_redaction_rejection_and_exclude_paths(binary)
     test_evidence_windows_budgets_and_filtering(binary)
-    print('OK: memory mine evidence windows, budgets, protection rules, filtering, and dry run')
+    test_utf8_and_detector_matrix(binary)
+    test_yaml_config_shapes_symlinks_and_custom_regex(binary)
+    test_blood_strict_refusals_and_embed_warning(binary)
+    print('OK: memory mine evidence windows, budgets, protection rules, UTF-8, YAML, regex, filtering, and dry run')

@@ -7,11 +7,6 @@ priv struct AgentCorpus {
     taxonomy: str,
 }
 
-priv struct SessionConfig {
-    enabled: bool = true,
-    path: str = "",
-}
-
 priv fn print_out(text: str) needs { std.sys.Stdio } {
     let _ = try std.sys.Stdio.write_out(text)
 }
@@ -20,43 +15,12 @@ priv fn print_err(text: str) needs { std.sys.Stdio } {
     let _ = try std.sys.Stdio.write_err_bytes(text)
 }
 
-pub fn load_session_config(config_path: str) -> SessionConfig
-needs { config.Yaml, std.sys.Env, std.sys.Fs } {
-    let out = SessionConfig {}
-    let file = config.config_path(config_path)
-    if file.is_empty() { return out }
-    let bytes = std.sys.Fs.read_regular_bounded_nofollow(file, 1024 * 1024) catch { _ => return out }
-    let raw = bytes.to_str() catch { _ => return out }
-    if raw.trim().is_empty() { return out }
-    let in_sessions = false
-    for line in raw.split("\n") {
-        let trimmed = line.trim()
-        if trimmed.is_empty() || trimmed.starts_with("#") { continue }
-        let ind: u64 = 0
-        while ind < line.len() && line.byte(ind) == ' ' { ind += 1 }
-        if ind == 0 {
-            in_sessions = trimmed == "sessions:"
-            continue
-        }
-        if !in_sessions { continue }
-        if trimmed.starts_with("enabled:") {
-            let v = std.text.lower(yaml_unquote(trimmed[8..]))
-            if v == "false" || v == "no" || v == "0" { out.enabled = false }
-            else if v == "true" || v == "yes" || v == "1" { out.enabled = true }
-        } else if trimmed.starts_with("path:") {
-            out.path = yaml_unquote(trimmed[5..])
-        }
-    }
-    out
-}
-
-pub fn resolve_mine_session_db(opts: MineOptions) -> Result<str, str>
-needs { config.Yaml, agents.profile.Native, std.sys.Env, std.sys.Fs } {
-    let scfg = load_session_config(opts.config_path)
-    if opts.no_session || !scfg.enabled {
+pub fn resolve_mine_session_db(cfg: cmd.CliConfig, no_session: bool, session_db_path: str) -> Result<str, str>
+needs { std.sys.Env } {
+    if no_session || !cfg.sessions_enabled {
         return .Err("session storage is disabled (check sessions.enabled and --no-session)")
     }
-    session.resolve_session_db(opts.session_db_path, scfg.path)
+    session.resolve_session_db(session_db_path, cfg.sessions_path)
 }
 
 pub fn resolve_agent(filter: str, session_agent: str) -> str {
@@ -407,6 +371,12 @@ needs { SqlNative, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
 pub fn mine(opts: MineOptions) -> Result<(), str>
 needs { SqlNative, config.Yaml, image.Native, agents.profile.Native, render.markdown.Parser, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc } {
     let promote_mode = validate_mine_options(opts)?
+    if opts.insights {
+        return .Err("--insights is not available yet")
+    }
+    if !opts.embed_provider.trim().is_empty() {
+        return .Err("--embed-provider is not available yet")
+    }
     let cfg_res = config.load_config(opts.config_path)
     let cfg = match move cfg_res {
         .Ok(c) => move c,
@@ -420,7 +390,7 @@ needs { SqlNative, config.Yaml, image.Native, agents.profile.Native, render.mark
 
     let (provider_name, model_name, base) = resolve_memory_provider_route(cfg, opts.config_path, opts.model, opts.use_fast_model, watcher)?
     let mem_db = resolve_db_path(opts.db_path, opts.default_db_path)
-    let sess_db = resolve_mine_session_db(opts)?
+    let sess_db = resolve_mine_session_db(cfg, opts.no_session, opts.session_db_path)?
 
     let current_id = session_current_id(sess_db)?
     let source_sessions = session_list_sources(sess_db, "")?
@@ -571,8 +541,12 @@ needs { SqlNative, config.Yaml, image.Native, agents.profile.Native, render.mark
             },
         }
     }
-    if opts.embed && opts.dry_run {
-        print_out("Dry run mode: skipping EMBED phase.\n")
+    if opts.embed {
+        if opts.dry_run {
+            print_out("Dry run mode: skipping EMBED phase.\n")
+        } else {
+            print_err("warning: embedding is not available yet; skipping EMBED phase\n")
+        }
     }
     if promote_mode != "never" {
         if opts.dry_run {
