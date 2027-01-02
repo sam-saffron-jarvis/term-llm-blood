@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import secrets
 import shutil
+import sqlite3
 import sys
 import urllib.error
 import urllib.request
@@ -395,6 +396,44 @@ def main():
             )
             assert "STARTUP_SECRET" in outs_np[0] and str(startup) in outs_np[1], outs_np
             assert sid_np not in (sid_b, sid_c)
+
+            # 10. Failure to persist the project binding must report response.failed (not silently succeed).
+            st, unarch = api(server.url, fx.token, "PATCH", f"/v1/projects/{pid_b}", {"archived": False})
+            assert st == 200, (st, unarch)
+            db_path = fx.root / "sessions.db"
+            conn = sqlite3.connect(str(db_path))
+            try:
+                conn.execute(
+                    """CREATE TRIGGER fail_project_bind BEFORE UPDATE OF project_id ON sessions
+                       WHEN NEW.project_id != ''
+                       BEGIN SELECT RAISE(ABORT, 'bind failed'); END"""
+                )
+                conn.commit()
+            finally:
+                conn.close()
+            try:
+                plans.clear()
+                plans.append([])
+                plan_step["idx"] = 0
+                cid = "p-" + secrets.token_hex(4)
+                body = {
+                    "stream": True,
+                    "include_server_tools": True,
+                    "agent": "developer",
+                    "project_id": pid_b,
+                    "client_message_id": cid,
+                    "input": [{"type": "message", "role": "user", "content": "fail-bind", "client_message_id": cid}],
+                }
+                with request(server, "POST", "/v1/responses", token=fx.token, payload=body) as (_, resp):
+                    evs = [e for e in events(resp) if isinstance(e, dict)]
+                    assert evs and evs[-1]["type"] == "response.failed", evs[-3:]
+            finally:
+                conn = sqlite3.connect(str(db_path))
+                try:
+                    conn.execute("DROP TRIGGER IF EXISTS fail_project_bind")
+                    conn.commit()
+                finally:
+                    conn.close()
         finally:
             stop_proc(proc, log)
 
