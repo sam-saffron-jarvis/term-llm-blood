@@ -15,11 +15,12 @@ def read_inventory(web, path):
 def main(binary):
     with Web(binary, '--base-path', '/chat') as web:
         agents = read_inventory(web, '/v1/agents')
-        assert agents['agents'] == [], agents
-        assert agents['selectable'] == [], agents
+        names = [entry['name'] for entry in agents['agents']]
+        assert 'developer' in names and len(names) >= 1, agents
+        assert agents['selectable'] == names, agents
         actions = agents['approval_actions']
         assert isinstance(actions, dict), agents
-        assert all(name == '' and allowed is False for name, allowed in actions.items()), agents
+        assert actions.get('') is False and actions.get('developer') is True, agents
 
         skills = read_inventory(web, '/v1/skills')
         for key in ('skills', 'diagnostics', 'runs'):

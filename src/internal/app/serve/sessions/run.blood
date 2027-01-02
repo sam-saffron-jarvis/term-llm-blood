@@ -191,37 +191,102 @@ priv fn settle(mut runs: Runs, committed: bool, now: u64, failure: str = "", err
     terminal(mut runs,now)
 }
 
-pub fn post(req: app.serve.Request, name: str, model: str, cfg: cmd.CliConfig, path: str, profile: Option<app.serve.webagents.Profile>, mut runs: Runs)
+pub fn post(req: app.serve.Request, name: str, model: str, cfg: cmd.CliConfig, path: str, agents_state: app.serve.webagents.ServerAgents, mut runs: Runs)
 needs { classify.transport.Native, agents.profile.Native, mcp.Native, config.Yaml, image.Native, render.markdown.Parser, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc } {
     prune(mut runs,std.sys.Clock.now())
     if runs.active.is_some() { error(409,"Response already running"); return }
+    let pinned = agents_state.pinned.is_some()
     let input = match web_input(req.body) {
         .Ok(value) => move value,
-        .Err(reason) => { error(400,if profile.is_some() { reason } else { "Expected one user text message and stream:true" }); return },
+        .Err(reason) => { error(400,if pinned { reason } else { "Expected one user text message and stream:true" }); return },
     }
-    if !input.upload_ids.is_empty() && profile.is_none() { error(400,"Uploads require an installed web agent"); return }
-    if !app.serve.webagents.profile_request(profile,input.agent) { error(400,"Agent is fixed at startup"); return }
+    if !input.upload_ids.is_empty() && !pinned { error(400,"Uploads require an installed web agent"); return }
+    if pinned && !app.serve.webagents.profile_request(agents_state.pinned,input.agent) { error(400,"Agent is fixed at startup"); return }
     let chat = if req.sid.is_empty() {
         Chat { id: "", number: 0, provider: name.clone(), model: model.clone(), title: web_title(input.text), created: 0, updated: 0, turns: [] }
     } else {
         let .Some(prior) = load(req.sid) else { error(404,"Session not found"); return }
         move prior
     }
+    let dynamic_host = false
+    defer { if dynamic_host { let _ = mcp.Native.local_close() } }
+    let profile: Option<app.serve.webagents.Profile> = if pinned {
+        agents_state.pinned.clone()
+    } else {
+        let requested = input.agent.trim()
+        if chat.id.is_empty() {
+            if requested.is_empty() { .None }
+            else if !app.serve.webagents.selectable_contains(agents_state.selectable.view_of(), requested) {
+                error(400,"Unknown agent"); return
+            } else {
+                let selected = match app.serve.webagents.profile_resolve(agents_state.canonical_cfg,requested,agents_state.provider_flag) {
+                    .Ok(v) => move v,
+                    .Err(e) => { error(400,e); return },
+                }
+                selected.tools = match app.serve.webagents.tools_open(selected.names,agents_state.config_file,agents_state.read_dir,selected.provider,selected.model,selected.cfg.base_url) {
+                    .Ok(v) => move v,
+                    .Err(e) => { error(500,e); return },
+                }
+                dynamic_host = true
+                if !selected.run.read_dirs.is_empty() || selected.run.workspace_none || !selected.run.spawn_agents.is_empty() || selected.run.spawn_parallel > 0 {
+                    let _ = match app.ask.limit_host(agents.profile.AgentProfile { run: selected.run.clone() }) {
+                        .Ok(_) => {},
+                        .Err(e) => { error(500,e); return },
+                    }
+                }
+                selected.guard = match guardian.setup("serve",agents_state.approval_flag,selected.names,false,agents_state.config_file) {
+                    .Ok(v) => move v,
+                    .Err(e) => { error(500,e); return },
+                }
+                .Some(move selected)
+            }
+        } else {
+            if !requested.is_empty() && requested != chat.agent {
+                error(409,"Session belongs to another agent or workspace"); return
+            }
+            if chat.agent.is_empty() { .None } else {
+                let selected = match app.serve.webagents.profile_resolve(agents_state.canonical_cfg,chat.agent,agents_state.provider_flag) {
+                    .Ok(v) => move v,
+                    .Err(e) => { error(400,e); return },
+                }
+                selected.tools = match app.serve.webagents.tools_open(selected.names,agents_state.config_file,agents_state.read_dir,selected.provider,selected.model,selected.cfg.base_url) {
+                    .Ok(v) => move v,
+                    .Err(e) => { error(500,e); return },
+                }
+                dynamic_host = true
+                if !selected.run.read_dirs.is_empty() || selected.run.workspace_none || !selected.run.spawn_agents.is_empty() || selected.run.spawn_parallel > 0 {
+                    let _ = match app.ask.limit_host(agents.profile.AgentProfile { run: selected.run.clone() }) {
+                        .Ok(_) => {},
+                        .Err(e) => { error(500,e); return },
+                    }
+                }
+                selected.guard = match guardian.setup("serve",agents_state.approval_flag,selected.names,false,agents_state.config_file) {
+                    .Ok(v) => move v,
+                    .Err(e) => { error(500,e); return },
+                }
+                .Some(move selected)
+            }
+        }
+    }
     let workspace = if profile is .Some(p) { p.tools.workspace.clone() } else { "" }
+    let expected_provider = if profile is .Some(p) { p.provider.clone() } else { name.clone() }
+    let expected_model = if profile is .Some(p) { p.model.clone() } else { model.clone() }
     if chat.id.is_empty() {
+        chat.provider = expected_provider.clone()
+        chat.model = expected_model.clone()
         if profile is .Some(p) {
             chat.agent = p.key.clone()
-            chat.root = p.root.clone()
+            chat.root = if pinned { p.root.clone() } else { "" }
             chat.workspace = workspace.clone()
         }
     }
-    if !app.serve.webagents.profile_binding(profile,chat.agent,chat.root) || workspace != chat.workspace {
+    if pinned && (!app.serve.webagents.profile_binding(profile,chat.agent,chat.root) || workspace != chat.workspace) {
         error(409,"Session belongs to another agent or workspace"); return
     }
     if (!input.provider.is_empty() && input.provider != chat.provider) || (!input.model.is_empty() && input.model != chat.model && input.model != model_selector(chat)) {
         error(400,"Provider and model are fixed at startup"); return
     }
-    if ((chat.model != model || chat.provider != name) && !switched_identity(chat)) ||
+    if ((chat.model != expected_model || chat.provider != expected_provider) && !switched_identity(chat)) ||
         (!input.previous.is_empty() && input.previous != meta(chat).last) {
         error(409,"Stale session or changed provider; reload or start a new chat"); return
     }
@@ -278,6 +343,10 @@ needs { classify.transport.Native, agents.profile.Native, mcp.Native, config.Yam
     run.listeners.push(Listener { handle, after: 0 })
     publish(mut run,web_created(slot.response,chat.model))
     runs.active = .Some(move run)
+    if profile is .Some(p) {
+        runs.approval_effective = if p.guard.yolo { "yolo" } else if guardian.reviewing(p.guard) { "auto" } else { "prompt" }
+        runs.guardian_available = guardian.reviewing(p.guard)
+    }
     let timeout_ns = if runs.response_timeout_ns > 0 { runs.response_timeout_ns } else { app.serve.DEFAULT_RESPONSE_TIMEOUT_NS }
     let ledger = std.mem.replace<Runs>(mut runs,Runs {})
     let out = app.ask.Output { flags: app.ask.Flags {}, start: std.sys.Clock.now(), timeout: timeout_ns, rich: false, color: false, interactive: false, spinner: false, quiet_reply: true, web_rid: slot.response.clone(), web_runs: .Some(move ledger) }
