@@ -72,6 +72,7 @@ directory and its row get out of step.
 | `internal/llm/providers/responsesproviders/zen` | `internal/llm/providers/responsesproviders` | OpenCode Zen |
 | `internal/mcp` | Same | MCP client and the `mcp` command |
 | `internal/memory` | Same | Memory store, search and the `memory` command |
+| `internal/mentions` | Same | Project `@` mention parsing, discovery, fuzzy matching, and model mention helpers |
 | `internal/providerhttp` | Same | Shared provider HTTP client |
 | `internal/proxyclient` | Same | Inference through a delegated credential proxy |
 | `internal/render/markdown` | Same | Markdown to terminal text |

@@ -532,6 +532,8 @@ uint64_t term_web_store(uint64_t op, const uint8_t *data, size_t len, uint8_t *o
         v = db_web_push_presence(db, arg);
     if (op >= 21 && op <= 24 && arg)
         v = db_web_push_deliver(db, (int)(op - 20), arg);
+    if (op == 25 && arg)
+        v = db_web_session_workspace(db, arg, binding);
     json_decref(arg);
     if (!v)
         return 0;

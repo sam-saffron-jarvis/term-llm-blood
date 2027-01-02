@@ -1,0 +1,62 @@
+namespace mentions
+
+test "utf16 offsets handle surrogate pairs and reject split surrogates" {
+    let text = "😀 inspect @typ"
+    // 😀 is 4 UTF-8 bytes and 2 UTF-16 code units; " inspect @typ" is 13 UTF-16 code units -> total 15.
+    assert utf16_to_byte_offset(text, 0) == .Ok(0)
+    assert utf16_to_byte_offset(text, 1) == .Err("cursor_utf16 splits a surrogate pair")
+    assert utf16_to_byte_offset(text, 2) == .Ok(4)
+    assert utf16_to_byte_offset(text, 15) == .Ok(text.len())
+    assert utf16_to_byte_offset(text, 16) == .Err("cursor_utf16 is out of range")
+    assert utf16_to_byte_offset(text, -1) == .Err("cursor_utf16 is out of range")
+    assert utf16_len_range(text, 0, text.len()) == 15
+}
+
+test "active_token_at matches boundaries, quotes, CJK punctuation, and ignores emails" {
+    let text = "😀 inspect @typ"
+    let .Some(tok) = active_token_at(text, text.len()) else { assert false; return }
+    assert tok.query == "typ" && !tok.quoted && !tok.agent
+    assert utf16_len_range(text, 0, tok.start) == 11
+
+    assert active_token_at("me@example.com", 14) is .None
+
+    let cjk = "確認。@main"
+    let .Some(ct) = active_token_at(cjk, cjk.len()) else { assert false; return }
+    assert ct.query == "main"
+
+    let quoted = "open @\"dir with spaces/file"
+    let .Some(qt) = active_token_at(quoted, quoted.len()) else { assert false; return }
+    assert qt.quoted && qt.query == "dir with spaces/file"
+
+    // Closed quoted token is no longer active.
+    assert active_token_at("open @\"done\"", 12) is .None
+}
+
+test "insert_text quotes spaces and escapes reserved namespaces" {
+    assert insert_text("types.go", false) == "@types.go"
+    assert insert_text("typed", true) == "@typed/"
+    assert insert_text("my dir/a b.txt", false) == "@\"my dir/a b.txt\""
+    assert insert_text("agent:foo", false) == "@./agent:foo"
+    assert insert_text("model:gpt", false) == "@./model:gpt"
+    assert insert_text("m:fast", false) == "@./m:fast"
+}
+
+test "search_snapshot ranks files and directories deterministically with highlight segments" {
+    let snap = Snapshot {
+        root: "/tmp/example",
+        candidates: [
+            make_candidate("typed", .Directory),
+            make_candidate("typed/inside.txt", .File),
+            make_candidate("types.go", .File),
+        ],
+    }
+    let matches = search_snapshot(snap, "typ", 10)
+    assert matches.len() == 3
+    // "typed" (len 5: -5/8=0, dir -1) and "types.go" (len 8: -8/8=-1, file 0) tie on score; shorter path wins.
+    assert snap.candidates[matches[0].candidate].path == "typed"
+    assert snap.candidates[matches[1].candidate].path == "types.go"
+    let segs = match_segments("types.go", matches[1].positions.view_of())
+    assert segs.len() == 2
+    assert segs[0].text == "typ" && segs[0].matched
+    assert segs[1].text == "es.go" && !segs[1].matched
+}
