@@ -51,7 +51,7 @@ term-llm serve web --base-path /chat --auth bearer --agent workspace-reader \
 
 The agent works in the folder you start the server from. Keep that folder separate from the private store. `--read-dir` is optional and, if given, must be that folder's canonical absolute path. Open `http://127.0.0.1:8080/chat/`, connect, and ask the agent to read `observation.txt` (create it with non-sensitive content first).
 
-The profile can enable `read_file`, `write_file`, `edit_file`, `glob`, `grep`, `shell`, skills (`activate_skill`, `search_skills`, inline `/skill-name` context, and `/v1/skills`), and (for built-in and per-session agents) managed child agents (`spawn_agent`, `wait_agent`, `continue_agent`, `cancel_agent`, `list_agents`), with the same tool code and checks as `ask`. File tools stay inside the folder. A shell command does not: it runs as you and can reach anything you can. Web search and MCP servers are not available to a web agent yet. Do not combine installed-agent Web mode with `api` or `jobs`.
+The profile can enable `read_file`, `write_file`, `edit_file`, `glob`, `grep`, `shell`, skills (`activate_skill`, `search_skills`, inline `/skill-name` context, and `/v1/skills`), MCP servers (configured in `mcp.json`, selected via `agent.yaml` `mcp:` or `/v1/sessions/:id/mcp`), and (for built-in and per-session agents) managed child agents (`spawn_agent`, `wait_agent`, `continue_agent`, `cancel_agent`, `list_agents`), with the same tool code and checks as `ask`. File tools stay inside the folder. A shell command does not: it runs as you and can reach anything you can. Web search is not available to a web agent yet. Do not combine installed-agent Web mode with `api` or `jobs`.
 
 Choose who approves actions with `--approval`:
 
